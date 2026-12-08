@@ -1,7 +1,9 @@
 //! The five cases ported from `crates/collab-ws/tests/e2e.rs`, plus a viewer's refusal, an
-//! unsupported edit refused before the document changes, and increment 1.5's TASK §9 matrix:
-//! reconnect from a committed base, three clients on different pages, commenter/viewer roles,
-//! an encrypted PDF refused at open, and a 600-page document edited and committed.
+//! unsupported edit refused before the document changes, and the rest of the TASK §9 matrix that
+//! needs no wire: reconnect from a committed base, three clients on different pages, commenter and
+//! viewer roles, an encrypted PDF refused at open, a 600-page document edited and committed, a
+//! field value with its compare-and-set conflict, two clients editing one comment body, three
+//! clients following ordered structural changes, and a commit that keeps links and bookmarks.
 //!
 //! The room is gone here, as it is in increment 1: a case applies the change the author proposed
 //! to the author's replica and then the same accepted change to the others, which is what the
@@ -9,7 +11,8 @@
 
 use std::sync::Arc;
 
-use pdfcraft_engine::{Markup, NoteIcon, ReviewState};
+use pdfcraft_engine::{Markup, NoteIcon, ReviewState, Session};
+use pdfcraft_render::LinkTarget;
 use pdfcraft_testkit::Pdf;
 
 use crate::apply::{Access, AdapterError, PdfAdapter};
@@ -28,6 +31,34 @@ fn fixture(pages: usize) -> Vec<u8> {
             .stream("", format!("BT /F1 24 Tf 20 150 Td (Page {}) Tj ET", page + 1));
     }
     pdf.build()
+}
+
+/// A one-page PDF with an AcroForm holding one text field `name`, whose value is `initial`.
+fn acroform(initial: &str) -> Vec<u8> {
+    Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R /AcroForm 3 0 R >>")
+        .obj("<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 200 300] >>")
+        .obj("<< /Fields [5 0 R] /DA (/Helv 10 Tf 0 g) /DR << /Font << /Helv 6 0 R >> >> >>")
+        .obj("<< /Type /Page /Parent 2 0 R /Contents 7 0 R /Resources << /Font << /F1 6 0 R >> >> /Annots [5 0 R] >>")
+        .obj(format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /TU (Name) /Rect [20 250 180 270] /P 4 0 R /F 4 /V ({initial}) >>"))
+        .obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        .stream("", "BT /F1 18 Tf 20 150 Td (Form) Tj ET")
+        .build()
+}
+
+/// A two-page PDF with an external link on page 0 and two bookmarks pointing at the pages.
+fn linked_and_bookmarked() -> Vec<u8> {
+    Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R /Outlines 7 0 R >>")
+        .obj("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 300] >>")
+        .obj("<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Annots [6 0 R] >>")
+        .obj("<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>")
+        .stream("", "0 0 m 100 100 l S")
+        .obj("<< /Type /Annot /Subtype /Link /Rect [10 10 60 60] /P 3 0 R /A << /S /URI /URI (https://example.com/) >> >>")
+        .obj("<< /Type /Outlines /First 8 0 R /Last 9 0 R /Count 2 >>")
+        .obj("<< /Title (Chapter 1) /Parent 7 0 R /Dest [3 0 R /Fit] /Next 9 0 R >>")
+        .obj("<< /Title (Chapter 2) /Parent 7 0 R /Dest [4 0 R /Fit] >>")
+        .build()
 }
 
 /// The same fixture encrypted with AES-256 and the given user password. An empty user password
@@ -509,4 +540,138 @@ fn a_large_document_edits_and_commits() {
     assert_eq!(committed.view().annotation("ada-last").map(|annotation| annotation.page), Some(PAGES - 1));
     assert_eq!(committed.view().annotation("bo-last").map(|annotation| annotation.page), Some(PAGES - 1));
     assert_eq!(committed.view().page(PAGES / 2).map(|page| page.rotation), Some(180));
+}
+
+#[test]
+fn a_field_value_is_a_whole_string_merge_with_a_compare_and_set() {
+    let mut ada = PdfAdapter::open("form.pdf", acroform("draft")).expect("the form opens");
+    let mut bo = PdfAdapter::open("form.pdf", acroform("draft")).expect("the form opens");
+
+    // The projection reads the field and its whole-string value.
+    for adapter in [&ada, &bo] {
+        let field = adapter.view().field("name").cloned().expect("the field is in the view");
+        assert_eq!(field.kind, "Text");
+        assert_eq!(field.value.as_deref(), Some("draft"));
+    }
+
+    // Ada's compare-and-set sees the value she expected and writes the whole string; the room's
+    // accepted change reaches Bo.
+    let set = PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned(), expect: Some("draft".to_owned()) };
+    ada.submit(Access::Edit, set.clone()).expect("the value is still what the change expects");
+    bo.apply(set).expect("the accepted value");
+    for adapter in [&ada, &bo] {
+        assert_eq!(adapter.view().field("name").and_then(|field| field.value.clone()).as_deref(), Some("Ada"));
+    }
+
+    // Bo built his change on "draft", which is gone: it is refused, never written over a value he
+    // did not see, and his replica is unchanged.
+    let before = bo.view();
+    let stale = PdfChange::SetFieldValue { name: "name".to_owned(), value: "Bo".to_owned(), expect: Some("draft".to_owned()) };
+    assert!(matches!(bo.submit(Access::Edit, stale), Err(AdapterError::Conflict(_))));
+    assert_eq!(bo.view(), before, "a refused field value leaves the replica as it was");
+
+    // Retrying against the head succeeds: the conflict is the stale expectation, not the value.
+    bo.submit(Access::Edit, PdfChange::SetFieldValue { name: "name".to_owned(), value: "Bo".to_owned(), expect: Some("Ada".to_owned()) })
+        .expect("the head is now what Bo expects");
+    assert_eq!(bo.view().field("name").and_then(|field| field.value.clone()).as_deref(), Some("Bo"));
+}
+
+#[test]
+fn two_clients_editing_one_comment_body_conflict_on_the_stale_expectation() {
+    let mut ada = open(1);
+    let mut bo = open(1);
+    let add = note("ada-1", "draft", "ada");
+    ada.submit(Access::Edit, add.clone()).expect("the note");
+    bo.apply(add).expect("the accepted note");
+
+    // Both clients hold "draft"; the room orders Ada's whole-string change first.
+    let ada_edit = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "final".to_owned(), expect: Some("draft".to_owned()) };
+    ada.submit(Access::Edit, ada_edit.clone()).expect("Ada saw the text she expected");
+
+    // Bo's edit is built on the same text; it is refused rather than overwriting a body he did
+    // not see, and his replica is unchanged.
+    let before = bo.view();
+    let bo_edit = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "mine".to_owned(), expect: Some("draft".to_owned()) };
+    assert!(matches!(bo.submit(Access::Edit, bo_edit), Err(AdapterError::Conflict(_))));
+    assert_eq!(bo.view(), before, "a refused comment body leaves the replica as it was");
+
+    // The accepted change reaches Bo; his retry against the head succeeds, and both replicas
+    // converge on the last accepted text.
+    bo.apply(ada_edit).expect("the room broadcasts the accepted text");
+    assert_eq!(bo.view().annotation("ada-1").and_then(|annotation| annotation.contents.clone()).as_deref(), Some("final"));
+    let retry = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "mine".to_owned(), expect: Some("final".to_owned()) };
+    bo.submit(Access::Edit, retry.clone()).expect("the head is now what Bo expects");
+    ada.apply(retry).expect("the accepted retry");
+    assert_eq!(ada.view().annotation("ada-1").and_then(|annotation| annotation.contents.clone()).as_deref(), Some("mine"));
+    assert_eq!(ada.view(), bo.view());
+}
+
+#[test]
+fn three_clients_follow_ordered_structural_changes_while_they_comment() {
+    let mut ada = open(3);
+    let mut bo = open(3);
+    let mut cy = open(3);
+
+    // Each client authors one comment on its own page; every accepted change reaches the others.
+    let c0 = note_on("ada-p0", 0, "first", "ada");
+    let c1 = note_on("bo-p1", 1, "second", "bo");
+    let c2 = note_on("cy-p2", 2, "third", "cy");
+    ada.submit(Access::Edit, c0.clone()).expect("ada comments page 0");
+    bo.apply(c0.clone()).expect("the accepted comment");
+    cy.apply(c0).expect("the accepted comment");
+    bo.submit(Access::Edit, c1.clone()).expect("bo comments page 1");
+    ada.apply(c1.clone()).expect("the accepted comment");
+    cy.apply(c1).expect("the accepted comment");
+    cy.submit(Access::Edit, c2.clone()).expect("cy comments page 2");
+    ada.apply(c2.clone()).expect("the accepted comment");
+    bo.apply(c2).expect("the accepted comment");
+
+    // The room orders three structural changes by three different participants: a rotation, a
+    // delete of a page that carries a comment, and an insert of a whole page from another file.
+    let rotate = PdfChange::RotatePage { page: 0, degrees: 90 };
+    ada.submit(Access::Edit, rotate.clone()).expect("ada rotates page 0");
+    bo.apply(rotate.clone()).expect("the accepted rotation");
+    cy.apply(rotate).expect("the accepted rotation");
+
+    let delete = PdfChange::DeletePage { page: 1 };
+    bo.submit(Access::Edit, delete.clone()).expect("bo deletes his own page");
+    ada.apply(delete.clone()).expect("the accepted delete");
+    cy.apply(delete).expect("the accepted delete");
+
+    let insert = PdfChange::InsertPage { at: 2, copy: fixture(1) };
+    cy.submit(Access::Edit, insert.clone()).expect("cy inserts a page");
+    ada.apply(insert.clone()).expect("the accepted insert");
+    bo.apply(insert).expect("the accepted insert");
+
+    // Every participant followed the same order: one page fewer, one page in, and the comment on
+    // the deleted page is gone on all three.
+    for adapter in [&ada, &bo, &cy] {
+        assert_eq!(adapter.page_count(), 3, "the structural changes keep one page count on every replica");
+        assert_eq!(adapter.view().page(0).map(|page| page.rotation), Some(90));
+        assert_eq!(names(adapter), vec!["ada-p0".to_owned(), "cy-p2".to_owned()], "the comment on the deleted page is gone");
+    }
+    assert_eq!(ada.view(), bo.view());
+    assert_eq!(ada.view(), cy.view());
+}
+
+#[test]
+fn a_commit_keeps_links_and_bookmarks() {
+    let mut adapter = PdfAdapter::open("linked.pdf", linked_and_bookmarked()).expect("the fixture opens");
+    assert_eq!(adapter.view().outline.iter().map(|node| node.title.as_str()).collect::<Vec<_>>(), vec!["Chapter 1", "Chapter 2"]);
+
+    adapter.submit(Access::Edit, note("ada-1", "kept", "ada")).expect("a comment");
+    let bytes = adapter.save().expect("the commit writes the working file");
+
+    // The committed file still resolves the link and both bookmarks to their pages.
+    let mut session = Session::new();
+    let id = session.open_new("committed.pdf".to_owned(), Arc::new(bytes)).expect("the committed file opens");
+    let document = session.get(id).expect("the document is open");
+    let outline: Vec<(String, Option<usize>)> = document.info.outline.iter().map(|item| (item.title.clone(), item.page)).collect();
+    assert_eq!(outline, vec![("Chapter 1".to_owned(), Some(0)), ("Chapter 2".to_owned(), Some(1))]);
+    assert_eq!(document.info.links.len(), 1);
+    assert!(matches!(&document.info.links[0].target, LinkTarget::Uri(uri) if uri.as_str() == "https://example.com/"));
+    assert!(
+        document.info.annotations.iter().any(|annotation| annotation.name.as_deref() == Some("ada-1")),
+        "the comment is in the commit beside the link and the bookmarks"
+    );
 }
