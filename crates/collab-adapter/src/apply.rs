@@ -1,0 +1,379 @@
+//! `apply` glue through `Session::apply`, and the copies a delete keeps for its undo.
+//!
+//! The adapter owns one authoritative document. A change is resolved against the document before
+//! it is written: a comment address that is gone, a parent a structural change removed, or an
+//! `expect` that no longer holds is refused and nothing changes. Delete keeps the annotation body
+//! (or the page bytes) under a copy token, and `annotation.restore`/`page.restore` put it back as
+//! an ordinary change; the room broadcasts the restored body, which is why a replica can also
+//! apply a restore it never held the token for.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use pdfcraft_engine::{DocId, Edit, FieldValue, FormFieldKind, NewAnnotation, ReviewState, Session};
+use serde_json::Value;
+
+use crate::change::{Mark, PdfChange, StyleOverride};
+use crate::schema::{Kind, MAX_PAGE_COPY_BYTES, PdfSchema, Property, Unit};
+use crate::view::PdfView;
+
+/// What the session lets this participant do. A viewer is refused at command entry, not only in
+/// the interface (RFC-0020 surface 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    View,
+    Edit,
+}
+
+/// Why a change was refused. A refusal is always before the document changes.
+#[derive(Debug, thiserror::Error)]
+pub enum AdapterError {
+    #[error("a viewer may not change the document")]
+    Forbidden,
+    #[error("the change is missing `{0}`")]
+    Missing(&'static str),
+    #[error("`{0}` has the wrong type")]
+    Type(&'static str),
+    #[error("{0} is not shared in a collaboration session yet")]
+    Unsupported(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{what} is {got}; the limit is {max}")]
+    OverBound { what: &'static str, unit: Unit, max: usize, got: usize },
+    #[error("the change conflicts with the document: {0}")]
+    Conflict(String),
+    #[error("the engine refused the change: {0}")]
+    Refused(String),
+    #[error("the document could not be opened: {0}")]
+    Open(String),
+}
+
+/// What an applied change leaves for the room: the `/NM` it wrote, the copy a delete kept, the
+/// restored body, or the page bytes a delete removed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Applied {
+    /// The comment name the change wrote (an add, a reply or a restore).
+    pub name: Option<String>,
+    /// The token a delete kept its copy under; `None` when nothing was kept (a comment that was
+    /// in the file before the session has no body this replica saw).
+    pub copy: Option<String>,
+    /// The body a restore wrote — what the room broadcasts, so a replica applies it too.
+    pub body: Option<Value>,
+    /// The bytes of a deleted page, for the replicas and for the undo.
+    pub page_copy: Option<Vec<u8>>,
+}
+
+/// Copies kept for undo; oldest are dropped past it.
+const KEPT_COPIES: usize = 256;
+
+/// One authoritative PDF, open through the engine façade.
+pub struct PdfAdapter {
+    session: Session,
+    id: DocId,
+    /// The body of every comment this session added, by `/NM`. A delete of one of these has a
+    /// reversible copy; a comment that was in the file has none.
+    known: HashMap<String, Value>,
+    /// Deleted comment bodies, by copy token, oldest first.
+    copies: Vec<(String, Value)>,
+    /// Deleted page bytes, by copy token, oldest first.
+    page_copies: Vec<(String, Vec<u8>)>,
+    next_copy: u64,
+}
+
+impl PdfAdapter {
+    /// Open a document for a session.
+    pub fn open(name: &str, bytes: Vec<u8>) -> Result<Self, AdapterError> {
+        let mut session = Session::new();
+        let id = session.open_new(name.to_owned(), Arc::new(bytes)).map_err(|error| AdapterError::Open(error.to_string()))?;
+        Ok(Self { session, id, known: HashMap::new(), copies: Vec::new(), page_copies: Vec::new(), next_copy: 1 })
+    }
+
+    /// The document's merge-class projection.
+    pub fn view(&self) -> PdfView {
+        self.session.get(self.id).map(PdfView::of).unwrap_or_default()
+    }
+
+    /// The page count of the working document.
+    pub fn page_count(&self) -> usize {
+        self.session.get(self.id).map(|document| document.info.pages.len()).unwrap_or(0)
+    }
+
+    /// New PDF bytes of one page (Extract Pages): the copy a structural change carries.
+    pub fn page_copy(&self, page: usize) -> Result<Vec<u8>, AdapterError> {
+        let bytes = self.session.extract(self.id, &[page]).map_err(|error| AdapterError::Refused(error.to_string()))?;
+        Ok(bytes.as_ref().clone())
+    }
+
+    /// The working file, as Commit writes it.
+    pub fn save(&self) -> Result<Vec<u8>, AdapterError> {
+        let bytes = self.session.save_bytes(self.id).map_err(|error| AdapterError::Refused(error.to_string()))?;
+        Ok(bytes.as_ref().clone())
+    }
+
+    /// A participant's own change: a viewer is refused before anything is resolved.
+    pub fn submit(&mut self, access: Access, change: PdfChange) -> Result<Applied, AdapterError> {
+        if access != Access::Edit {
+            return Err(AdapterError::Forbidden);
+        }
+        self.apply(change)
+    }
+
+    /// Apply an accepted change to this replica. `stored` is the body to keep for a comment this
+    /// session adds.
+    pub fn apply(&mut self, change: PdfChange) -> Result<Applied, AdapterError> {
+        let stored = matches!(&change, PdfChange::AddAnnotation { .. } | PdfChange::Reply { .. }).then(|| change.to_value());
+        let applied = match change {
+            PdfChange::AddAnnotation { name, page, mark, style, contents, author } => self.add(name, page, mark, style, contents, author),
+            PdfChange::SetAnnotationContents { name, text, expect } => self.set_contents(name, text, expect),
+            PdfChange::Reply { name, parent, text, author, state } => self.reply(name, parent, text, author, state),
+            PdfChange::DeleteAnnotation { name } => self.delete_annotation(name),
+            PdfChange::RestoreAnnotation { copy, body } => self.restore_annotation(copy, body),
+            PdfChange::SetFieldValue { name, value, expect } => self.set_field(name, value, expect),
+            PdfChange::RotatePage { page, degrees } => self.rotate(page, degrees),
+            PdfChange::DeletePage { page } => self.delete_page(page),
+            PdfChange::InsertPage { at, copy } => self.insert_page(at, copy),
+            PdfChange::DuplicatePage { source, at } => self.duplicate_page(source, at),
+            PdfChange::RestorePage { at, copy, page_copy } => self.restore_page(at, copy, page_copy),
+        }?;
+        if let (Some(name), Some(body)) = (applied.name.clone(), stored) {
+            self.known.insert(name, body);
+        }
+        Ok(applied)
+    }
+
+    // ── comments ─────────────────────────────────────────────────────────────
+
+    fn add(
+        &mut self,
+        name: String,
+        page: usize,
+        mark: Mark,
+        style: StyleOverride,
+        contents: String,
+        author: String,
+    ) -> Result<Applied, AdapterError> {
+        if page >= self.page_count() {
+            return Err(AdapterError::Conflict(format!("page {page} is not in the document")));
+        }
+        if self.view().annotation(&name).is_some() {
+            return Err(AdapterError::Conflict(format!("a comment named {name} is already here")));
+        }
+        let shape = mark.to_shape();
+        let style = style.apply(&shape);
+        let new = NewAnnotation { page, shape, style, contents, author };
+        self.write(Edit::AddAnnotationNamed(new, name.clone()))?;
+        Ok(Applied { name: Some(name), ..Applied::default() })
+    }
+
+    fn set_contents(&mut self, name: String, text: String, expect: Option<String>) -> Result<Applied, AdapterError> {
+        let (page, index, current) = self.resolve(&name)?;
+        if let Some(expect) = expect
+            && current.as_deref() != Some(expect.as_str())
+        {
+            return Err(AdapterError::Conflict(format!("the comment {name} no longer says what the undo expected")));
+        }
+        self.write(Edit::SetAnnotationContents { page, index, text })?;
+        Ok(Applied::default())
+    }
+
+    fn reply(
+        &mut self,
+        name: String,
+        parent: String,
+        text: Option<String>,
+        author: String,
+        state: Option<ReviewState>,
+    ) -> Result<Applied, AdapterError> {
+        let (page, index, _) = self.resolve(&parent)?;
+        if self.view().annotation(&name).is_some() {
+            return Err(AdapterError::Conflict(format!("a comment named {name} is already here")));
+        }
+        let edit = match state {
+            Some(state) => Edit::SetAnnotationStatusNamed { page, index, state, author, name: name.clone() },
+            None => Edit::ReplyToAnnotationNamed { page, index, text: text.unwrap_or_default(), author, name: name.clone() },
+        };
+        self.write(edit)?;
+        Ok(Applied { name: Some(name), ..Applied::default() })
+    }
+
+    fn delete_annotation(&mut self, name: String) -> Result<Applied, AdapterError> {
+        let (page, index, _) = self.resolve(&name)?;
+        let body = self.known.remove(&name);
+        let token = body.as_ref().map(|_| self.next_token());
+        if let (Some(token), Some(body)) = (token.clone(), body) {
+            self.keep_copy(token, body);
+        }
+        self.write(Edit::DeleteAnnotation { page, index })?;
+        Ok(Applied { copy: token, ..Applied::default() })
+    }
+
+    fn restore_annotation(&mut self, copy: Option<String>, body: Option<Value>) -> Result<Applied, AdapterError> {
+        let body = match (copy, body) {
+            (Some(token), _) => self
+                .copies
+                .iter()
+                .rev()
+                .find(|(kept, _)| *kept == token)
+                .map(|(_, body)| body.clone())
+                .ok_or_else(|| AdapterError::Conflict(format!("the copy {token} is not in this session")))?,
+            (None, Some(body)) => body,
+            (None, None) => return Err(AdapterError::Missing("copy or body")),
+        };
+        let change = PdfChange::from_value(&body)?;
+        if !matches!(&change, PdfChange::AddAnnotation { .. } | PdfChange::Reply { .. }) {
+            return Err(AdapterError::Invalid("a restored body must add a comment or a reply".into()));
+        }
+        let restored = self.apply(change)?;
+        Ok(Applied { body: Some(body), ..restored })
+    }
+
+    // ── fields ──────────────────────────────────────────────────────────────
+
+    fn set_field(&mut self, name: String, value: String, expect: Option<String>) -> Result<Applied, AdapterError> {
+        let (kind, current) = self.field(&name)?;
+        if let Some(expect) = expect
+            && current != expect
+        {
+            return Err(AdapterError::Conflict(format!("the field {name} no longer holds what the undo expected")));
+        }
+        self.write(Edit::SetFieldValue { name, value: field_value(kind, &value) })?;
+        Ok(Applied::default())
+    }
+
+    // ── pages ───────────────────────────────────────────────────────────────
+
+    fn rotate(&mut self, page: usize, degrees: i64) -> Result<Applied, AdapterError> {
+        if page >= self.page_count() {
+            return Err(AdapterError::Conflict(format!("page {page} is not in the document")));
+        }
+        self.write(Edit::RotatePages { pages: vec![page], degrees })?;
+        Ok(Applied::default())
+    }
+
+    fn delete_page(&mut self, page: usize) -> Result<Applied, AdapterError> {
+        if page >= self.page_count() {
+            return Err(AdapterError::Conflict(format!("page {page} is not in the document")));
+        }
+        let bytes = self.page_copy(page).ok().filter(|bytes| bytes.len() <= MAX_PAGE_COPY_BYTES);
+        let token = bytes.as_ref().map(|_| self.next_token());
+        if let (Some(token), Some(bytes)) = (token.clone(), bytes.clone()) {
+            self.keep_page_copy(token, bytes);
+        }
+        self.write(Edit::DeletePages { pages: vec![page] })?;
+        Ok(Applied { copy: token, page_copy: bytes, ..Applied::default() })
+    }
+
+    fn insert_page(&mut self, at: usize, copy: Vec<u8>) -> Result<Applied, AdapterError> {
+        self.check_page_copy(&copy)?;
+        if at > self.page_count() {
+            return Err(AdapterError::Conflict(format!("there is no position {at} in the document")));
+        }
+        self.write(insert_edit("page-copy.pdf", copy, at))?;
+        Ok(Applied::default())
+    }
+
+    fn duplicate_page(&mut self, source: usize, at: Option<usize>) -> Result<Applied, AdapterError> {
+        if source >= self.page_count() {
+            return Err(AdapterError::Conflict(format!("page {source} is not in the document")));
+        }
+        self.write(Edit::DuplicatePages { pages: vec![source], at })?;
+        Ok(Applied::default())
+    }
+
+    fn restore_page(&mut self, at: usize, copy: Option<String>, page_copy: Option<Vec<u8>>) -> Result<Applied, AdapterError> {
+        let bytes = match (copy, page_copy) {
+            (_, Some(bytes)) => bytes,
+            (Some(token), None) => self
+                .page_copies
+                .iter()
+                .rev()
+                .find(|(kept, _)| *kept == token)
+                .map(|(_, bytes)| bytes.clone())
+                .ok_or_else(|| AdapterError::Conflict(format!("the page copy {token} is not in this session")))?,
+            (None, None) => return Err(AdapterError::Missing("copy or bytes")),
+        };
+        self.check_page_copy(&bytes)?;
+        if at > self.page_count() {
+            return Err(AdapterError::Conflict(format!("there is no position {at} in the document")));
+        }
+        self.write(insert_edit("restored-page.pdf", bytes.clone(), at))?;
+        Ok(Applied { page_copy: Some(bytes), ..Applied::default() })
+    }
+
+    // ── shared ──────────────────────────────────────────────────────────────
+
+    fn write(&mut self, edit: Edit) -> Result<(), AdapterError> {
+        self.session.apply(self.id, edit).map_err(|error| AdapterError::Refused(error.to_string()))
+    }
+
+    /// A comment's (page, `/Annots` index, text), by `/NM`.
+    fn resolve(&self, name: &str) -> Result<(usize, usize, Option<String>), AdapterError> {
+        let document = self.session.get(self.id).ok_or_else(|| AdapterError::Conflict("the document is gone".into()))?;
+        let annotation = document
+            .info
+            .annotations
+            .iter()
+            .find(|annotation| annotation.name.as_deref() == Some(name))
+            .ok_or_else(|| AdapterError::Conflict(format!("the comment {name} is not in the document")))?;
+        Ok((annotation.page, annotation.index, annotation.contents.clone()))
+    }
+
+    /// A field's kind and its value as one string.
+    fn field(&self, name: &str) -> Result<(FormFieldKind, String), AdapterError> {
+        let document = self.session.get(self.id).ok_or_else(|| AdapterError::Conflict("the document is gone".into()))?;
+        let field = document
+            .form
+            .iter()
+            .find(|field| field.name == name)
+            .ok_or_else(|| AdapterError::Conflict(format!("the field {name} is not in the form")))?;
+        Ok((field.kind, field.value.first().cloned().unwrap_or_default()))
+    }
+
+    fn check_page_copy(&self, copy: &[u8]) -> Result<(), AdapterError> {
+        PdfSchema::check_len(Kind::Page, Property::PageCopy, copy.len())?;
+        if !copy.starts_with(b"%PDF-") {
+            return Err(AdapterError::Invalid("a page copy must be a PDF file".into()));
+        }
+        Ok(())
+    }
+
+    fn next_token(&mut self) -> String {
+        let n = self.next_copy;
+        self.next_copy = self.next_copy.saturating_add(1);
+        format!("c{n}")
+    }
+
+    fn keep_copy(&mut self, token: String, body: Value) {
+        self.copies.push((token, body));
+        if self.copies.len() > KEPT_COPIES {
+            self.copies.remove(0);
+        }
+    }
+
+    fn keep_page_copy(&mut self, token: String, bytes: Vec<u8>) {
+        self.page_copies.push((token, bytes));
+        if self.page_copies.len() > KEPT_COPIES {
+            self.page_copies.remove(0);
+        }
+    }
+}
+
+/// One page's PDF inserted at `at`: the copy travels whole, so every replica inserts the same page.
+fn insert_edit(name: &str, bytes: Vec<u8>, at: usize) -> Edit {
+    Edit::InsertPagesFrom {
+        name: name.to_owned(),
+        bytes: Arc::new(bytes),
+        pages: Some(vec![0]),
+        at,
+        field_conflicts: pdfcraft_engine::FieldConflicts::Rename,
+    }
+}
+
+/// The engine's value for a field's whole-string value, as the branch maps it.
+fn field_value(kind: FormFieldKind, text: &str) -> FieldValue {
+    match kind {
+        FormFieldKind::Radio => FieldValue::Radio((!text.is_empty()).then(|| text.to_owned())),
+        FormFieldKind::Combo | FormFieldKind::List => FieldValue::Choice(vec![text.to_owned()]),
+        _ => FieldValue::Text(text.to_owned()),
+    }
+}

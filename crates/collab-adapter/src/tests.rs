@@ -1,0 +1,330 @@
+//! The five cases ported from `crates/collab-ws/tests/e2e.rs`, plus a viewer's refusal and an
+//! unsupported edit refused before the document changes.
+//!
+//! The room is gone here, as it is in increment 1: a case applies the change the author proposed
+//! to the author's replica and then the same accepted change to the others, which is what the
+//! room broadcasts. A late joiner applies the accepted changes in order to a fresh replica.
+
+use pdfcraft_engine::{Markup, NoteIcon, ReviewState};
+use pdfcraft_testkit::Pdf;
+
+use crate::apply::{Access, AdapterError, PdfAdapter};
+use crate::change::{Mark, PdfChange, StyleOverride};
+
+/// A small PDF with `pages` pages, each showing `Page N`.
+fn fixture(pages: usize) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages).map(|page| format!("{} 0 R", 4 + 2 * page)).collect();
+    let mut pdf = Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj(format!("<< /Type /Pages /Kids [{}] /Count {pages} /MediaBox [0 0 200 300] >>", kids.join(" ")))
+        .obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    for page in 0..pages {
+        pdf = pdf
+            .obj(format!("<< /Type /Page /Parent 2 0 R /Contents {} 0 R /Resources << /Font << /F1 3 0 R >> >> >>", 5 + 2 * page))
+            .stream("", format!("BT /F1 24 Tf 20 150 Td (Page {}) Tj ET", page + 1));
+    }
+    pdf.build()
+}
+
+fn open(pages: usize) -> PdfAdapter {
+    PdfAdapter::open("file-1.pdf", fixture(pages)).expect("the fixture opens")
+}
+
+fn note(name: &str, contents: &str, author: &str) -> PdfChange {
+    PdfChange::AddAnnotation {
+        name: name.to_owned(),
+        page: 0,
+        mark: Mark::Note { at: [40.0, 250.0], icon: NoteIcon::Comment },
+        style: StyleOverride::default(),
+        contents: contents.to_owned(),
+        author: author.to_owned(),
+    }
+}
+
+fn names(adapter: &PdfAdapter) -> Vec<String> {
+    adapter.view().annotation_names()
+}
+
+#[test]
+fn three_clients_converge_and_a_late_joiner_catches_up() {
+    let mut editor = open(1);
+    let mut commenter = open(1);
+    let mut viewer = open(1);
+
+    // The editor adds a comment; everybody applies the name the room accepted.
+    let add = note("ada-1", "hello", "ada");
+    let applied = editor.submit(Access::Edit, add.clone()).expect("an editor may comment");
+    assert_eq!(applied.name.as_deref(), Some("ada-1"));
+    commenter.apply(add.clone()).expect("the accepted add");
+    viewer.apply(add).expect("the accepted add");
+
+    // The commenter replies in the same thread.
+    let reply = PdfChange::Reply {
+        name: "bo-1".to_owned(),
+        parent: "ada-1".to_owned(),
+        text: Some("agreed".to_owned()),
+        author: "bo".to_owned(),
+        state: None,
+    };
+    commenter.submit(Access::Edit, reply.clone()).expect("a commenter may reply");
+    editor.apply(reply.clone()).expect("the accepted reply");
+    viewer.apply(reply).expect("the accepted reply");
+    for adapter in [&editor, &commenter, &viewer] {
+        assert_eq!(names(adapter), vec!["ada-1".to_owned(), "bo-1".to_owned()]);
+    }
+
+    // A viewer may not write, even though the replica applies what the room accepts.
+    let forbidden = note("cy-1", "x", "cy");
+    assert!(matches!(viewer.submit(Access::View, forbidden), Err(AdapterError::Forbidden)));
+
+    // The editor rotates the page; the change is structural, and everyone follows.
+    let rotate = PdfChange::RotatePage { page: 0, degrees: 90 };
+    editor.submit(Access::Edit, rotate.clone()).expect("an editor may rotate");
+    commenter.apply(rotate.clone()).expect("the accepted rotation");
+    viewer.apply(rotate).expect("the accepted rotation");
+    for adapter in [&editor, &commenter, &viewer] {
+        assert_eq!(adapter.view().page(0).map(|page| page.rotation), Some(90));
+    }
+
+    // A late joiner starts from the original file and replays the accepted changes.
+    let mut late = open(1);
+    for change in [note("ada-1", "hello", "ada"), reply_change(), PdfChange::RotatePage { page: 0, degrees: 90 }] {
+        late.apply(change).expect("the journal replays");
+    }
+    assert_eq!(names(&late), vec!["ada-1".to_owned(), "bo-1".to_owned()]);
+    assert_eq!(late.view().page(0).map(|page| page.rotation), Some(90));
+    assert_eq!(late.view().annotations.len(), 2);
+}
+
+fn reply_change() -> PdfChange {
+    PdfChange::Reply { name: "bo-1".to_owned(), parent: "ada-1".to_owned(), text: Some("agreed".to_owned()), author: "bo".to_owned(), state: None }
+}
+
+#[test]
+fn two_clients_share_a_typed_highlight() {
+    let mut ada = open(1);
+    let mut bo = open(1);
+    let quads = vec![[20.0, 200.0, 120.0, 200.0, 20.0, 190.0, 120.0, 190.0]];
+    let change = PdfChange::AddAnnotation {
+        name: "ada-hl-1".to_owned(),
+        page: 0,
+        mark: Mark::TextMarkup { markup: Markup::Highlight, quads: quads.clone() },
+        style: StyleOverride { color: Some([0.1, 0.7, 0.3]), opacity: Some(0.4), width: None },
+        contents: "look here".to_owned(),
+        author: "ada".to_owned(),
+    };
+    ada.submit(Access::Edit, change.clone()).expect("an editor may highlight");
+    bo.apply(change).expect("the accepted highlight");
+
+    for adapter in [&ada, &bo] {
+        let annotation = adapter.view().annotation("ada-hl-1").cloned().expect("the highlight reached the replica");
+        assert_eq!(annotation.subtype, "Highlight");
+        assert_eq!(annotation.contents.as_deref(), Some("look here"));
+        assert_eq!(annotation.quads.len(), 1);
+        for (got, want) in annotation.quads[0].iter().zip(&quads[0]) {
+            assert!((got - want).abs() < 0.01);
+        }
+        let color = annotation.color.expect("the highlight carries its colour");
+        for (got, want) in color.iter().zip([0.1, 0.7, 0.3]) {
+            assert!((f64::from(*got) - want).abs() < 0.01);
+        }
+    }
+
+    let mut late = open(1);
+    late.apply(PdfChange::AddAnnotation {
+        name: "ada-hl-1".to_owned(),
+        page: 0,
+        mark: Mark::TextMarkup { markup: Markup::Highlight, quads },
+        style: StyleOverride { color: Some([0.1, 0.7, 0.3]), opacity: Some(0.4), width: None },
+        contents: "look here".to_owned(),
+        author: "ada".to_owned(),
+    })
+    .expect("the journal replays the highlight");
+    assert!(late.view().annotation("ada-hl-1").is_some());
+}
+
+#[test]
+fn two_clients_undo_a_deleted_comment_and_a_deleted_page() {
+    let mut ada = open(2);
+    let mut bo = open(2);
+
+    let add = note("ada-1", "kept", "ada");
+    ada.submit(Access::Edit, add.clone()).expect("the note");
+    bo.apply(add).expect("the accepted note");
+
+    // Bo deletes Ada's comment; both replicas lose it.
+    let delete = PdfChange::DeleteAnnotation { name: "ada-1".to_owned() };
+    let applied = bo.submit(Access::Edit, delete.clone()).expect("the delete");
+    let copy = applied.copy.expect("the delete kept a copy");
+    ada.apply(delete).expect("the accepted delete");
+    for adapter in [&ada, &bo] {
+        assert!(names(adapter).is_empty(), "the comment is gone on every replica");
+    }
+
+    // The undo names the server's copy; the restored body is what the room broadcasts.
+    let restored = bo.submit(Access::Edit, PdfChange::RestoreAnnotation { copy: Some(copy), body: None }).expect("the undo");
+    let body = restored.body.expect("a restore writes the body it put back");
+    ada.apply(PdfChange::RestoreAnnotation { copy: None, body: Some(body) }).expect("the broadcast restore");
+    for adapter in [&ada, &bo] {
+        assert_eq!(names(adapter), vec!["ada-1".to_owned()], "the comment came back from the copy");
+        assert_eq!(adapter.view().annotation("ada-1").and_then(|annotation| annotation.contents.clone()).as_deref(), Some("kept"));
+    }
+
+    // The same for a page: the copy the delete kept puts it back on both replicas.
+    let delete = PdfChange::DeletePage { page: 1 };
+    let applied = ada.submit(Access::Edit, delete.clone()).expect("the page delete");
+    bo.apply(delete).expect("the accepted page delete");
+    for adapter in [&ada, &bo] {
+        assert_eq!(adapter.page_count(), 1);
+    }
+    let restored = ada.submit(Access::Edit, PdfChange::RestorePage { at: 1, copy: applied.copy, page_copy: None }).expect("the page undo");
+    let bytes = restored.page_copy.expect("the restore carries the page back");
+    bo.apply(PdfChange::RestorePage { at: 1, copy: None, page_copy: Some(bytes) }).expect("the broadcast page");
+    for adapter in [&ada, &bo] {
+        assert_eq!(adapter.page_count(), 2, "the page is back on every replica");
+    }
+}
+
+#[test]
+fn two_clients_insert_and_duplicate_a_page_and_converge() {
+    let mut ada = open(2);
+    let mut bo = open(2);
+
+    // Bo edits page 0 first (a merge edit: it does not renumber anything).
+    let comment = note("bo-1", "note", "bo");
+    bo.submit(Access::Edit, comment.clone()).expect("the comment");
+    ada.apply(comment).expect("the accepted comment");
+
+    // Ada inserts a copy of page 1 at the top; the page travels whole.
+    let copy = ada.page_copy(1).expect("a one-page copy");
+    let insert = PdfChange::InsertPage { at: 0, copy };
+    ada.submit(Access::Edit, insert.clone()).expect("the insert");
+    bo.apply(insert).expect("the accepted insert");
+    for adapter in [&ada, &bo] {
+        assert_eq!(adapter.page_count(), 3, "the page is on every replica");
+        assert_eq!(names(adapter), vec!["bo-1".to_owned()], "the comment survives the insert");
+    }
+
+    // The undo of the insert is a delete of the page it put there.
+    let undo = PdfChange::DeletePage { page: 0 };
+    ada.submit(Access::Edit, undo.clone()).expect("the insert's undo");
+    bo.apply(undo).expect("the accepted delete");
+    for adapter in [&ada, &bo] {
+        assert_eq!(adapter.page_count(), 2, "the undo returns the page count");
+    }
+
+    // Duplicate page 0 right after itself.
+    let duplicate = PdfChange::DuplicatePage { source: 0, at: Some(1) };
+    ada.submit(Access::Edit, duplicate.clone()).expect("the duplicate");
+    bo.apply(duplicate).expect("the accepted duplicate");
+    for adapter in [&ada, &bo] {
+        assert_eq!(adapter.page_count(), 3);
+        // The copy carries the source page's comment and its `/NM` with it, so the document now
+        // lists the name twice (the branch's page copy is whole bytes, not a rename). Both
+        // replicas still agree on the order; addressing the first is increment 1's behaviour.
+        assert_eq!(names(adapter), vec!["bo-1".to_owned(), "bo-1".to_owned()]);
+    }
+}
+
+#[test]
+fn a_commit_produces_a_readable_pdf() {
+    let mut adapter = open(1);
+    adapter.submit(Access::Edit, note("ada-1", "kept", "ada")).expect("the note");
+    let bytes = adapter.save().expect("the commit writes the working file");
+    assert!(bytes.starts_with(b"%PDF-"));
+
+    let committed = PdfAdapter::open("committed.pdf", bytes).expect("the committed file opens");
+    assert_eq!(committed.page_count(), 1);
+    let annotation = committed.view().annotation("ada-1").cloned().expect("the comment is in the file");
+    assert_eq!(annotation.contents.as_deref(), Some("kept"));
+}
+
+#[test]
+fn a_viewer_cannot_write() {
+    let mut viewer = open(1);
+    let before = viewer.view();
+    assert!(matches!(viewer.submit(Access::View, note("cy-1", "x", "cy")), Err(AdapterError::Forbidden)));
+    assert_eq!(viewer.view(), before, "a refused change leaves the document as it was");
+}
+
+#[test]
+fn an_unsupported_edit_is_refused_before_the_document_changes() {
+    let adapter = open(1);
+    let before = adapter.view();
+
+    // The op table has no page-text path: it is refused at command entry.
+    let text = serde_json::json!({"action": "page.text.set", "page": 0, "text": "x"});
+    assert!(matches!(PdfChange::from_value(&text), Err(AdapterError::Unsupported(_))));
+
+    // A shape the projection cannot carry is refused too, and nothing changes.
+    let stamp = serde_json::json!({
+        "action": "annotation.add", "nm": "s-1", "page": 0,
+        "shape": {"kind": "stamp", "rect": [0, 0, 10, 10]},
+        "contents": "", "author": "ada"
+    });
+    assert!(matches!(PdfChange::from_value(&stamp), Err(AdapterError::Unsupported(_))));
+    assert_eq!(adapter.view(), before);
+    assert_eq!(adapter.page_count(), 1);
+}
+
+#[test]
+fn a_reply_to_a_comment_that_is_gone_is_refused() {
+    let mut adapter = open(1);
+    let reply = PdfChange::Reply {
+        name: "bo-late".to_owned(),
+        parent: "ada-1".to_owned(),
+        text: Some("too late".to_owned()),
+        author: "bo".to_owned(),
+        state: None,
+    };
+    assert!(matches!(adapter.submit(Access::Edit, reply), Err(AdapterError::Conflict(_))));
+    assert!(adapter.view().annotations.is_empty(), "the refused reply added nothing");
+}
+
+#[test]
+fn a_status_reply_is_a_named_reply_and_survives_the_copy() {
+    let mut ada = open(1);
+    let mut bo = open(1);
+    let add = note("ada-1", "please review", "ada");
+    ada.submit(Access::Edit, add.clone()).expect("the note");
+    bo.apply(add).expect("the accepted note");
+
+    let status = PdfChange::Reply {
+        name: "bo-status".to_owned(),
+        parent: "ada-1".to_owned(),
+        text: None,
+        author: "bo".to_owned(),
+        state: Some(ReviewState::Accepted),
+    };
+    bo.submit(Access::Edit, status.clone()).expect("the status");
+    ada.apply(status).expect("the accepted status");
+    for adapter in [&ada, &bo] {
+        let reply = adapter.view().annotation("bo-status").cloned().expect("the status reply");
+        assert_eq!(reply.state.as_deref(), Some("Accepted"));
+        assert_eq!(reply.in_reply_to.as_deref(), Some("ada-1"));
+        assert_eq!(reply.contents.as_deref(), Some("Accepted set by bo"));
+    }
+
+    // The status survives the delete copy: the restored reply is still a status reply.
+    let delete = PdfChange::DeleteAnnotation { name: "bo-status".to_owned() };
+    let applied = ada.submit(Access::Edit, delete.clone()).expect("the delete");
+    bo.apply(delete).expect("the accepted delete");
+    let restored = ada.submit(Access::Edit, PdfChange::RestoreAnnotation { copy: applied.copy, body: None }).expect("the undo");
+    bo.apply(PdfChange::RestoreAnnotation { copy: None, body: restored.body }).expect("the broadcast restore");
+    for adapter in [&ada, &bo] {
+        let reply = adapter.view().annotation("bo-status").cloned().expect("the restored reply");
+        assert_eq!(reply.state.as_deref(), Some("Accepted"));
+        assert_eq!(reply.in_reply_to.as_deref(), Some("ada-1"));
+    }
+}
+
+#[test]
+fn a_field_value_is_a_whole_string_merge() {
+    let mut ada = open(1);
+    let mut bo = open(1);
+    // The fixture has no form; a session refuses a field the document does not have.
+    let set = PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned(), expect: None };
+    assert!(matches!(ada.submit(Access::Edit, set.clone()), Err(AdapterError::Conflict(_))));
+    assert!(matches!(bo.apply(set), Err(AdapterError::Conflict(_))));
+    assert_eq!(ada.view(), bo.view());
+}

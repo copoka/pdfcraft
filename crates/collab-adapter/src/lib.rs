@@ -1,0 +1,41 @@
+//! The PDF document model as the RFC-0020 collaboration contracts will call it.
+//!
+//! This is increment 1 of the adapter (`docs/collab/adapters.md`): the half of the adapter the
+//! contract will call, and which the closed `feature/realtime-collaboration` branch already
+//! proves. It names no trait, because the live-session contracts PR does not exist yet and a local
+//! `DocSchema`-shaped trait would be another protocol copy (RFC-0040 rule 16). It carries no
+//! envelope, no operation ids and no ordering: those belong to the room, and increment 2 is
+//! `impl DocSchema`/`impl HubAdapter` over this module when the contract lands.
+//!
+//! Four pieces, each a module:
+//!
+//! - [`schema`] — `PdfSchema`: the node kinds, which kind may hold which, and the property bounds
+//!   the protocol and the 160 KiB page channel impose.
+//! - [`view`] — `PdfView`: a document's merge-class projection (pages, comments, form fields, the
+//!   outline) as a replica sees it.
+//! - [`change`] — `PdfChange`: the merge-class mapping both ways, with the wire names the branch
+//!   asserts stable, plus the structural page changes the ported cases need. A page copy travels
+//!   whole (base64 in the body), so every replica inserts the same page.
+//! - [`apply`] — `PdfAdapter`: `apply` glue through `Session::apply`. A comment is addressed by
+//!   `/NM` (ADR-0002), so the named engine edits (`AddAnnotationNamed`, `ReplyToAnnotationNamed`,
+//!   `SetAnnotationStatusNamed`) write the name the room accepted on every replica.
+//!
+//! Two properties are the whole `Texts` surface here (adapters.md §3): a comment body
+//! (`annotation.set_contents`) and a form-field value (`field.set_value`), both whole strings.
+//! Page text is not in a session on purpose. An edit the projection cannot represent is refused
+//! at command entry, before the document changes.
+
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+pub mod apply;
+pub mod change;
+pub mod schema;
+pub mod view;
+
+pub use apply::{Access, AdapterError, Applied, PdfAdapter};
+pub use change::{ChangeClass, Mark, PdfChange, StyleOverride};
+pub use schema::{Bound, Kind, PdfSchema, Property, Unit};
+pub use view::{AnnotationNode, FieldNode, OutlineNode, PageNode, PdfView};
+
+#[cfg(test)]
+mod tests;

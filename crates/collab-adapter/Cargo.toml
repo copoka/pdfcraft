@@ -1,0 +1,18 @@
+[package]
+name = "pdfcraft-collab-adapter"
+description = "The PDF model as RFC-0020's collaboration contracts see it: kinds, bounds, a merge-class view and the change mapping"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pdfcraft-engine = { workspace = true }
+pdfcraft-render = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+pdfcraft-testkit = { workspace = true }
