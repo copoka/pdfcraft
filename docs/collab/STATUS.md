@@ -6600,8 +6600,11 @@ Code: `apply.rs` gains `Access::Comment`, the `Encrypted` refusal and the `info.
 (a real AES-256 save, `Cargo.lock` +1 line). The branch is rebased onto `origin/main` `c04ba665a`
 (0 behind); the fork head keeps the fork's `.github/workflows` and stays on the reachable fork
 base `981193ad4`, so `copoka/pdfcraft#2` is the gate (the host `agents` still rejects the key).
-The known red `pdfcraft::startup_log` is the fork-base `ci.yml` missing `libxkbcommon-x11-0`
-(queue item `pdfcraft-fork-ci-xkbcommon`), not adapter code.
 
-Next: read the fork run on the new head, fix only adapter findings, and keep the PR merge-ready.
-`DocSchema`/`HubAdapter`, presence and the wire stay increment 2 until the contracts PR opens.
+The gate ran on `f6dc03afd` (run 48063611536): `cargo xtask ci` passes every step and all 25
+adapter tests, including the five new cases; the only red is `pdfcraft::startup_log`, the
+fork-base `ci.yml` missing `libxkbcommon-x11-0` (queue item `pdfcraft-fork-ci-xkbcommon`), not
+adapter code. `copoka/pdfcraft#2` is MERGEABLE with 0 unresolved threads. This record is a
+docs-only commit after that gate: the code tree is unchanged since `f6dc03afd`.
+
+Next: increment 2 (`DocSchema`/`HubAdapter`), presence and the wire wait for the contracts PR.

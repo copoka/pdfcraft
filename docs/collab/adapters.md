@@ -139,32 +139,6 @@ structural-versus-merge case is the branch's own refused reply to a deleted pare
 (`two_clients_reply_with_a_status_and_a_deleted_parent_refuses_a_reply`): a merge-class change
 addressed to a scope a structural change removed is refused, never resurrected.
 
-## Increment 1.5: the TASK §9 matrix without the contracts (2026-12-08T12:48Z)
-
-The adapter's tests now close the TASK §9 matrix that needs no wire, no room and no contracts PR.
-`crates/collab-adapter/src/tests.rs` is 512 lines (the page count grows to 5 new cases):
-
-- **Reconnect and catch-up.** A replica reopens from the committed base (the journal cursor is
-  the committed version), does not replay a change the base already carries, and applies the tail
-  (a reply and a page insert in the room's order) to the head; it then equals the client that
-  stayed connected.
-- **Three clients, three pages.** Each authors one comment on its own page; the accepted `/NM`
-  reaches the other two, no page is renumbered, all three views are equal, and a late joiner
-  replays the three changes to the same view.
-- **Commenter and viewer.** `Access` gains `Comment`: annotation changes only (comment body,
-  reply, delete, restore), while a rotation, page delete, duplicate or form value is refused at
-  command entry with the replica unchanged; `View` still refuses even a comment. This is the
-  role enforcement `adapters.md` §6 asks for in the schema, not a wire change.
-- **Encrypted PDF: refusal.** `PdfAdapter::open` returns `AdapterError::Encrypted` both for a file
-  the engine opens with an empty user password (`info.encrypted`) and for one that needs a
-  password (`OpenError::NeedsPassword`); never a silent read-only replica.
-- **Large document.** A 600-page fixture is commented on pages 0 and 599, rotated on page 300,
-  and committed; the reopened file keeps every page, both comments and the rotation.
-
-The only dependency added is `pdfcraft-cos` as a dev-dependency (L1 → L7 is allowed): the
-encrypted fixture is a real AES-256 save, not a hand-written `/Encrypt` stub. Wire changes,
-presence and the `DocSchema`/`HubAdapter` trait still wait for the contracts PR (increment 2).
-
 ## Landed: increment 1 (2026-12-07)
 
 `feat/collab-adapter-projection` from `origin/main` `d7d898c8e` holds `crates/collab-adapter`
@@ -245,3 +219,29 @@ The comment is a carrier for the contracts PR, not a change request to `craft-cr
 `d375f0595`, 174 commits above the merge base `271e479c5`, 823 behind `origin/main`
 `b192e36ff`; line counts are `wc -l` at that head. `#6622` and `#7657` are closed; no open
 `copoka` PR remains in this repository.
+
+## Increment 1.5: the TASK §9 matrix without the contracts (2026-12-08T12:48Z)
+
+The adapter's tests now close the TASK §9 matrix that needs no wire, no room and no contracts PR.
+`crates/collab-adapter/src/tests.rs` is 512 lines (the page count grows to 5 new cases):
+
+- **Reconnect and catch-up.** A replica reopens from the committed base (the journal cursor is
+  the committed version), does not replay a change the base already carries, and applies the tail
+  (a reply and a page insert in the room's order) to the head; it then equals the client that
+  stayed connected.
+- **Three clients, three pages.** Each authors one comment on its own page; the accepted `/NM`
+  reaches the other two, no page is renumbered, all three views are equal, and a late joiner
+  replays the three changes to the same view.
+- **Commenter and viewer.** `Access` gains `Comment`: annotation changes only (comment body,
+  reply, delete, restore), while a rotation, page delete, duplicate or form value is refused at
+  command entry with the replica unchanged; `View` still refuses even a comment. This is the
+  role enforcement `adapters.md` §6 asks for in the schema, not a wire change.
+- **Encrypted PDF: refusal.** `PdfAdapter::open` returns `AdapterError::Encrypted` both for a file
+  the engine opens with an empty user password (`info.encrypted`) and for one that needs a
+  password (`OpenError::NeedsPassword`); never a silent read-only replica.
+- **Large document.** A 600-page fixture is commented on pages 0 and 599, rotated on page 300,
+  and committed; the reopened file keeps every page, both comments and the rotation.
+
+The only dependency added is `pdfcraft-cos` as a dev-dependency (L1 → L7 is allowed): the
+encrypted fixture is a real AES-256 save, not a hand-written `/Encrypt` stub. Wire changes,
+presence and the `DocSchema`/`HubAdapter` trait still wait for the contracts PR (increment 2).
