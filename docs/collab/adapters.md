@@ -245,3 +245,30 @@ The adapter's tests now close the TASK §9 matrix that needs no wire, no room an
 The only dependency added is `pdfcraft-cos` as a dev-dependency (L1 → L7 is allowed): the
 encrypted fixture is a real AES-256 save, not a hand-written `/Encrypt` stub. Wire changes,
 presence and the `DocSchema`/`HubAdapter` trait still wait for the contracts PR (increment 2).
+
+## Increment 1.6: the rest of the TASK §9 matrix (2026-12-08T15:00Z)
+
+`crates/collab-adapter/src/tests.rs` closes the matrix cases that still needed no wire. The new
+fixtures are built with `pdfcraft_testkit::Pdf` and are the adapter's own work:
+
+- `acroform(initial)`: one page, an `/AcroForm` with one `Tx` field `name` whose `/V` is `initial`.
+- `linked_and_bookmarked()`: two pages, an external `/URI` link on page 0 and a two-item
+  `/Outlines` tree pointing at pages 0 and 1.
+
+The cases:
+
+- **Field value, compare-and-set, conflict.** The view reads the field and its whole-string value;
+  `field.set_value` with the expected head writes and replicates; a stale `expect` is `Conflict`
+  with the replica unchanged, and the retry against the head succeeds.
+- **One annotation body, two clients.** Both hold the same `annotation.set_contents` base; the
+  room orders the first, the second's compare-and-set is refused, then the accepted body reaches
+  the second replica and its retry converges.
+- **Structural changes with three active participants.** Three clients comment on three pages,
+  then follow one ordered sequence (rotate page 0, delete the page that carries a comment, insert
+  a whole page from another file). Every replica keeps the same page count, rotation and `/NM`
+  set; the comment on the deleted page is gone everywhere.
+- **Commit keeps links and bookmarks.** After a comment, `save` reopens with the same `/Outlines`
+  titles and pages and the same `/URI` link; the comment sits beside them.
+
+Only `tests.rs` changed besides these docs: no projection or engine edit, no new dependency. The
+gate is `copoka/pdfcraft#2`, whose head carries the same tree with the fork's own workflows.

@@ -6608,3 +6608,29 @@ adapter code. `copoka/pdfcraft#2` is MERGEABLE with 0 unresolved threads. This r
 docs-only commit after that gate: the code tree is unchanged since `f6dc03afd`.
 
 Next: increment 2 (`DocSchema`/`HubAdapter`), presence and the wire wait for the contracts PR.
+
+## Increment 1.6: the rest of the TASK §9 matrix (2026-12-08T15:00Z)
+
+`crates/collab-adapter/src/tests.rs` now covers the remaining §9 cases that need no wire: the
+AcroForm fixture and `field.set_value` with a compare-and-set (a stale `expect` is `Conflict`,
+the retry against the head succeeds); two clients editing one comment body (the second
+compare-and-set is refused, the accepted body and the retry converge); three clients following
+one ordered structural sequence (rotate, delete a commented page, insert a page from another
+file) to one page count, rotation and `/NM` set; and a commit that keeps the external link and
+both bookmarks. Fixtures are `pdfcraft_testkit::Pdf`; only `tests.rs` changed.
+
+Code head `9352f3535` on `origin/main` `c04ba665a` (0 behind). The fork gate branch carries the
+same tree with the fork's own `.github/workflows`; `copoka/pdfcraft#2` is the gate: run
+48099022921 (head `2d88e6cf8`) passes 10 of 11 `cargo xtask ci` steps and all 25 adapter tests,
+including the four new cases. The one red is `pdfcraft::startup_log`, the fork-base `ci.yml`
+missing `libxkbcommon-x11-0` (queue item `pdfcraft-fork-ci-xkbcommon`), not adapter code.
+
+The run before it (48087675900) caught a real test-order defect: the one-body conflict case
+submitted Bo's stale compare before the room's accepted change reached him, so the replica still
+held the expected text and the write passed. The case now applies the accepted change first, as
+the room does, and the stale compare is refused. `copoka/pdfcraft#2` is MERGEABLE with 0
+unresolved threads; this record is a docs-only commit after the gate, so the code tree is
+unchanged since `2d88e6cf8`. `adapters.md` has the section.
+
+Next: increment 2 (`DocSchema`/`HubAdapter`) when the RFC-0020 contracts PR opens; presence and
+the wire still wait for it. Host `agents` remains unavailable (item 33); the fork CI is the gate.
