@@ -584,21 +584,21 @@ fn two_clients_editing_one_comment_body_conflict_on_the_stale_expectation() {
     ada.submit(Access::Edit, add.clone()).expect("the note");
     bo.apply(add).expect("the accepted note");
 
-    // Both clients hold "draft"; the room orders Ada's whole-string change first.
+    // Both clients hold "draft"; the room orders Ada's whole-string change first and delivers it
+    // to Bo before Bo's own edit is considered.
     let ada_edit = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "final".to_owned(), expect: Some("draft".to_owned()) };
     ada.submit(Access::Edit, ada_edit.clone()).expect("Ada saw the text she expected");
+    bo.apply(ada_edit).expect("the room orders Ada's edit before Bo's");
+    assert_eq!(bo.view().annotation("ada-1").and_then(|annotation| annotation.contents.clone()).as_deref(), Some("final"));
 
-    // Bo's edit is built on the same text; it is refused rather than overwriting a body he did
-    // not see, and his replica is unchanged.
+    // Bo's pending edit was built on "draft", which the head no longer holds: the
+    // compare-and-set is refused, never overwriting a body he did not see.
     let before = bo.view();
     let bo_edit = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "mine".to_owned(), expect: Some("draft".to_owned()) };
     assert!(matches!(bo.submit(Access::Edit, bo_edit), Err(AdapterError::Conflict(_))));
     assert_eq!(bo.view(), before, "a refused comment body leaves the replica as it was");
 
-    // The accepted change reaches Bo; his retry against the head succeeds, and both replicas
-    // converge on the last accepted text.
-    bo.apply(ada_edit).expect("the room broadcasts the accepted text");
-    assert_eq!(bo.view().annotation("ada-1").and_then(|annotation| annotation.contents.clone()).as_deref(), Some("final"));
+    // The retry against the head succeeds, and both replicas converge on the last accepted text.
     let retry = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "mine".to_owned(), expect: Some("final".to_owned()) };
     bo.submit(Access::Edit, retry.clone()).expect("the head is now what Bo expects");
     ada.apply(retry).expect("the accepted retry");
