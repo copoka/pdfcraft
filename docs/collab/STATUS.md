@@ -6584,3 +6584,24 @@ Local upstream-ready branch `e93a1f184` (+docs) on `origin/main` `a9aadfd14` is
 still not pushed. Next: increment 2 (`DocSchema`/`HubAdapter`) when the
 contracts PR opens; with a `workflow`-scoped token, update the fork base
 `ci.yml` packages and open the upstream PRs.
+
+## Increment 1.5: the TASK §9 matrix without contracts (2026-12-08T12:48Z)
+
+`crates/collab-adapter/src/tests.rs` (512 lines) now covers the matrix half that needs no wire:
+a replica reconnects from the committed base, does not re-apply what the base carries, and
+follows the journal tail to the head; three clients comment different pages and converge; an
+`Access::Comment` commenter may annotate but not rotate/delete/duplicate a page or write a form
+value, while a viewer may not comment at all; `PdfAdapter::open` refuses an encrypted PDF
+(`AdapterError::Encrypted`, both with an empty user password and with a required one); and a
+600-page file is commented on pages 0 and 599, rotated and committed, then reopened intact.
+
+Code: `apply.rs` gains `Access::Comment`, the `Encrypted` refusal and the `info.encrypted` check;
+`change.rs` gains `is_annotation()`; the encrypted fixture uses `pdfcraft-cos` as a dev-dependency
+(a real AES-256 save, `Cargo.lock` +1 line). The branch is rebased onto `origin/main` `c04ba665a`
+(0 behind); the fork head keeps the fork's `.github/workflows` and stays on the reachable fork
+base `981193ad4`, so `copoka/pdfcraft#2` is the gate (the host `agents` still rejects the key).
+The known red `pdfcraft::startup_log` is the fork-base `ci.yml` missing `libxkbcommon-x11-0`
+(queue item `pdfcraft-fork-ci-xkbcommon`), not adapter code.
+
+Next: read the fork run on the new head, fix only adapter findings, and keep the PR merge-ready.
+`DocSchema`/`HubAdapter`, presence and the wire stay increment 2 until the contracts PR opens.

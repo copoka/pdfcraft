@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use pdfcraft_engine::{DocId, Edit, FieldValue, FormFieldKind, NewAnnotation, ReviewState, Session};
+use pdfcraft_render::OpenError;
 use serde_json::Value;
 
 use crate::change::{Mark, PdfChange, StyleOverride};
@@ -18,10 +19,13 @@ use crate::schema::{Kind, MAX_PAGE_COPY_BYTES, PdfSchema, Property, Unit};
 use crate::view::PdfView;
 
 /// What the session lets this participant do. A viewer is refused at command entry, not only in
-/// the interface (RFC-0020 surface 6).
+/// the interface (RFC-0020 surface 6). A commenter may address annotations and nothing else: a
+/// form value or a page change is refused the same way, so the role is enforced here rather than
+/// only in the UI (`adapters.md` §6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     View,
+    Comment,
     Edit,
 }
 
@@ -46,6 +50,8 @@ pub enum AdapterError {
     Refused(String),
     #[error("the document could not be opened: {0}")]
     Open(String),
+    #[error("the document is encrypted; a collaboration session opens only an unencrypted PDF")]
+    Encrypted,
 }
 
 /// What an applied change leaves for the room: the `/NM` it wrote, the copy a delete kept, the
@@ -81,10 +87,19 @@ pub struct PdfAdapter {
 }
 
 impl PdfAdapter {
-    /// Open a document for a session.
+    /// Open a document for a session. An encrypted file is refused: a session writes through the
+    /// engine's encryption handler, and a collaborative replica must keep the bytes it can write
+    /// back itself. This is the task's "correct refusal" for encrypted PDFs (§9), not a silent
+    /// read-only mode.
     pub fn open(name: &str, bytes: Vec<u8>) -> Result<Self, AdapterError> {
         let mut session = Session::new();
-        let id = session.open_new(name.to_owned(), Arc::new(bytes)).map_err(|error| AdapterError::Open(error.to_string()))?;
+        let id = session.open_new(name.to_owned(), Arc::new(bytes)).map_err(|error| match error {
+            OpenError::NeedsPassword | OpenError::WrongPassword => AdapterError::Encrypted,
+            other => AdapterError::Open(other.to_string()),
+        })?;
+        if session.get(id).is_some_and(|document| document.info.encrypted) {
+            return Err(AdapterError::Encrypted);
+        }
         Ok(Self { session, id, known: HashMap::new(), copies: Vec::new(), page_copies: Vec::new(), next_copy: 1 })
     }
 
@@ -110,9 +125,10 @@ impl PdfAdapter {
         Ok(bytes.as_ref().clone())
     }
 
-    /// A participant's own change: a viewer is refused before anything is resolved.
+    /// A participant's own change: a viewer is refused before anything is resolved, and a
+    /// commenter is held to annotation changes.
     pub fn submit(&mut self, access: Access, change: PdfChange) -> Result<Applied, AdapterError> {
-        if access != Access::Edit {
+        if access == Access::View || (access == Access::Comment && !change.is_annotation()) {
             return Err(AdapterError::Forbidden);
         }
         self.apply(change)

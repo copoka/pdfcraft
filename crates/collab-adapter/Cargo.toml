@@ -15,4 +15,5 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+pdfcraft-cos = { workspace = true }
 pdfcraft-testkit = { workspace = true }

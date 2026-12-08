@@ -132,6 +132,12 @@ impl PdfChange {
         }
     }
 
+    /// Whether this is an annotation change: what a commenter may submit. A form value is a
+    /// merge-class change but not an annotation, so a commenter may not write one.
+    pub const fn is_annotation(&self) -> bool {
+        !matches!(self, Self::SetFieldValue { .. }) && matches!(self.class(), ChangeClass::Merge)
+    }
+
     /// Read a change from its JSON body.
     pub fn from_value(value: &Value) -> Result<Self, AdapterError> {
         let action = value.get("action").and_then(Value::as_str).ok_or(AdapterError::Missing("action"))?;

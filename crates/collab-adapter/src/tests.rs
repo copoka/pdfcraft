@@ -1,9 +1,13 @@
-//! The five cases ported from `crates/collab-ws/tests/e2e.rs`, plus a viewer's refusal and an
-//! unsupported edit refused before the document changes.
+//! The five cases ported from `crates/collab-ws/tests/e2e.rs`, plus a viewer's refusal, an
+//! unsupported edit refused before the document changes, and increment 1.5's TASK §9 matrix:
+//! reconnect from a committed base, three clients on different pages, commenter/viewer roles,
+//! an encrypted PDF refused at open, and a 600-page document edited and committed.
 //!
 //! The room is gone here, as it is in increment 1: a case applies the change the author proposed
 //! to the author's replica and then the same accepted change to the others, which is what the
 //! room broadcasts. A late joiner applies the accepted changes in order to a fresh replica.
+
+use std::sync::Arc;
 
 use pdfcraft_engine::{Markup, NoteIcon, ReviewState};
 use pdfcraft_testkit::Pdf;
@@ -26,19 +30,40 @@ fn fixture(pages: usize) -> Vec<u8> {
     pdf.build()
 }
 
+/// The same fixture encrypted with AES-256 and the given user password. An empty user password
+/// opens without one and still reports `info.encrypted`.
+fn encrypted_fixture(user_password: &str) -> Vec<u8> {
+    let mut document = pdfcraft_cos::Document::open(Arc::new(fixture(1))).expect("the plain fixture opens");
+    document
+        .set_encryption(&pdfcraft_cos::NewEncryption {
+            algorithm: pdfcraft_cos::Algorithm::Aes256,
+            user_password,
+            owner_password: "owner",
+            permissions: -4,
+            encrypt_metadata: true,
+            seed: [3; 32],
+        })
+        .expect("the fixture is encrypted");
+    pdfcraft_cos::write_full(&document, &pdfcraft_cos::SaveOptions::default()).expect("the encrypted fixture writes")
+}
+
 fn open(pages: usize) -> PdfAdapter {
     PdfAdapter::open("file-1.pdf", fixture(pages)).expect("the fixture opens")
 }
 
-fn note(name: &str, contents: &str, author: &str) -> PdfChange {
+fn note_on(name: &str, page: usize, contents: &str, author: &str) -> PdfChange {
     PdfChange::AddAnnotation {
         name: name.to_owned(),
-        page: 0,
+        page,
         mark: Mark::Note { at: [40.0, 250.0], icon: NoteIcon::Comment },
         style: StyleOverride::default(),
         contents: contents.to_owned(),
         author: author.to_owned(),
     }
+}
+
+fn note(name: &str, contents: &str, author: &str) -> PdfChange {
+    note_on(name, 0, contents, author)
 }
 
 fn names(adapter: &PdfAdapter) -> Vec<String> {
@@ -327,4 +352,161 @@ fn a_field_value_is_a_whole_string_merge() {
     assert!(matches!(ada.submit(Access::Edit, set.clone()), Err(AdapterError::Conflict(_))));
     assert!(matches!(bo.apply(set), Err(AdapterError::Conflict(_))));
     assert_eq!(ada.view(), bo.view());
+}
+
+#[test]
+fn a_reconnecting_client_catches_up_from_the_committed_base() {
+    let mut ada = open(2);
+    let mut bo = open(2);
+
+    // A change lands while both are connected; the room commits the head.
+    let add = note("ada-1", "before the drop", "ada");
+    ada.submit(Access::Edit, add.clone()).expect("the note");
+    bo.apply(add.clone()).expect("the accepted note");
+    let committed = ada.save().expect("the commit writes the base");
+
+    // Bo reconnects from the committed file, not from the original bytes: the journal cursor is
+    // the committed version, so the base already carries the first change.
+    let mut reconnected = PdfAdapter::open("reconnected.pdf", committed).expect("the base opens");
+    assert_eq!(names(&reconnected), vec!["ada-1".to_owned()]);
+    assert!(matches!(reconnected.apply(add), Err(AdapterError::Conflict(_))), "the base is not replayed as a tail change");
+
+    // The tail made after the commit: a reply on page 0 and a structural insert, in the room's
+    // order. The reconnecting replica applies exactly those and reaches the head.
+    let reply = reply_change();
+    ada.submit(Access::Edit, reply.clone()).expect("the reply");
+    bo.apply(reply.clone()).expect("the accepted reply");
+    let insert = PdfChange::InsertPage { at: 1, copy: ada.page_copy(1).expect("a one-page copy") };
+    ada.submit(Access::Edit, insert.clone()).expect("the insert");
+    bo.apply(insert.clone()).expect("the accepted insert");
+    for change in [reply, insert] {
+        reconnected.apply(change).expect("the journal tail replays");
+    }
+    assert_eq!(reconnected.view(), ada.view(), "the reconnected replica reaches the head");
+    assert_eq!(reconnected.view(), bo.view(), "and agrees with the client that stayed connected");
+    assert_eq!(reconnected.page_count(), 3);
+}
+
+#[test]
+fn three_clients_comment_different_pages_and_converge() {
+    let mut ada = open(3);
+    let mut bo = open(3);
+    let mut cy = open(3);
+    let c0 = note_on("ada-p0", 0, "first", "ada");
+    let c1 = note_on("bo-p1", 1, "second", "bo");
+    let c2 = note_on("cy-p2", 2, "third", "cy");
+
+    // Each client authors one comment on its own page; the room broadcasts each accepted change
+    // to the other two. The authors keep the name the room accepted (its `/NM`).
+    ada.submit(Access::Edit, c0.clone()).expect("ada comments page 0");
+    for adapter in [&mut bo, &mut cy] {
+        adapter.apply(c0.clone()).expect("the accepted comment");
+    }
+    bo.submit(Access::Edit, c1.clone()).expect("bo comments page 1");
+    for adapter in [&mut ada, &mut cy] {
+        adapter.apply(c1.clone()).expect("the accepted comment");
+    }
+    cy.submit(Access::Edit, c2.clone()).expect("cy comments page 2");
+    for adapter in [&mut ada, &mut bo] {
+        adapter.apply(c2.clone()).expect("the accepted comment");
+    }
+
+    for adapter in [&ada, &bo, &cy] {
+        let view = adapter.view();
+        assert_eq!(view.annotations.len(), 3, "every replica holds all three comments");
+        for (name, page) in [("ada-p0", 0), ("bo-p1", 1), ("cy-p2", 2)] {
+            let annotation = view.annotation(name).expect("the comment is on every replica");
+            assert_eq!(annotation.page, page, "{name} stays on its page");
+        }
+        assert_eq!(adapter.page_count(), 3, "no client's comment renumbers a page");
+    }
+    assert_eq!(ada.view(), bo.view());
+    assert_eq!(ada.view(), cy.view());
+
+    // A late joiner replays the three accepted changes in order and sees the same document.
+    let mut late = open(3);
+    for change in [c0, c1, c2] {
+        late.apply(change).expect("the journal replays");
+    }
+    assert_eq!(late.view(), ada.view());
+}
+
+#[test]
+fn a_commenter_annotates_and_a_viewer_reads_only() {
+    let mut editor = open(2);
+    let mut commenter = open(2);
+    let mut viewer = open(2);
+
+    let add = note("ada-1", "please look", "ada");
+    editor.submit(Access::Edit, add.clone()).expect("the editor's note");
+    commenter.apply(add.clone()).expect("the accepted note");
+    viewer.apply(add).expect("the accepted note");
+
+    // A commenter may reply and change the comment body: annotation changes only.
+    let reply = reply_change();
+    commenter.submit(Access::Comment, reply.clone()).expect("a commenter may reply");
+    editor.apply(reply.clone()).expect("the accepted reply");
+    viewer.apply(reply).expect("the accepted reply");
+    let body = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "look here".to_owned(), expect: None };
+    commenter.submit(Access::Comment, body.clone()).expect("a commenter may edit a comment body");
+    editor.apply(body).expect("the accepted body");
+    assert_eq!(editor.view().annotation("ada-1").and_then(|annotation| annotation.contents.clone()).as_deref(), Some("look here"));
+
+    // A commenter may not rotate, delete or duplicate a page, nor write a form value; every
+    // refusal happens before the replica changes.
+    for change in [
+        PdfChange::RotatePage { page: 0, degrees: 90 },
+        PdfChange::DeletePage { page: 1 },
+        PdfChange::DuplicatePage { source: 0, at: None },
+        PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned(), expect: None },
+    ] {
+        let before = commenter.view();
+        assert!(matches!(commenter.submit(Access::Comment, change), Err(AdapterError::Forbidden)));
+        assert_eq!(commenter.view(), before, "a refused commenter change leaves the replica as it was");
+    }
+
+    // A viewer may not even comment.
+    let before = viewer.view();
+    assert!(matches!(viewer.submit(Access::View, note("cy-1", "x", "cy")), Err(AdapterError::Forbidden)));
+    assert_eq!(viewer.view(), before, "a refused viewer change leaves the replica as it was");
+}
+
+#[test]
+fn an_encrypted_document_is_refused_before_it_opens() {
+    // An owner-password-only file opens without a password, and the adapter still refuses it: a
+    // collaborative replica would have to write through the encryption handler, and TASK §9 asks
+    // for a correct refusal rather than a silent read-only mode.
+    assert!(matches!(PdfAdapter::open("encrypted.pdf", encrypted_fixture("")), Err(AdapterError::Encrypted)));
+
+    // With a user password the engine refuses the open first; the adapter reports the same
+    // encryption refusal, not a generic parse error.
+    assert!(matches!(PdfAdapter::open("locked.pdf", encrypted_fixture("user")), Err(AdapterError::Encrypted)));
+}
+
+#[test]
+fn a_large_document_edits_and_commits() {
+    const PAGES: usize = 600;
+    let mut ada = open(PAGES);
+    assert_eq!(ada.page_count(), PAGES);
+
+    // Comments at both ends and a rotation in the middle: every page stays addressable.
+    ada.submit(Access::Edit, note_on("ada-first", 0, "cover", "ada")).expect("a comment on page 0");
+    ada.submit(Access::Edit, note_on("ada-last", PAGES - 1, "back cover", "ada")).expect("a comment on the last page");
+    ada.submit(Access::Edit, PdfChange::RotatePage { page: PAGES / 2, degrees: 180 }).expect("a rotation");
+
+    // A commenter's change on the last page reaches a second replica.
+    let tail = note_on("bo-last", PAGES - 1, "seen", "bo");
+    ada.submit(Access::Edit, tail.clone()).expect("a second comment on the last page");
+    let mut bo = open(PAGES);
+    bo.apply(tail).expect("the accepted comment");
+    assert_eq!(bo.view().annotation("bo-last").map(|annotation| annotation.page), Some(PAGES - 1));
+    assert_eq!(bo.page_count(), PAGES);
+
+    // The commit stays a readable PDF with every page and the annotations.
+    let committed = PdfAdapter::open("large.pdf", ada.save().expect("a 600-page commit writes")).expect("the commit opens");
+    assert_eq!(committed.page_count(), PAGES);
+    assert_eq!(committed.view().annotation("ada-first").map(|annotation| annotation.page), Some(0));
+    assert_eq!(committed.view().annotation("ada-last").map(|annotation| annotation.page), Some(PAGES - 1));
+    assert_eq!(committed.view().annotation("bo-last").map(|annotation| annotation.page), Some(PAGES - 1));
+    assert_eq!(committed.view().page(PAGES / 2).map(|page| page.rotation), Some(180));
 }
