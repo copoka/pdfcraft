@@ -6665,3 +6665,28 @@ the fork's default branch exists.
 PdfCraft itself did not move: `feat/collab-adapter-projection-fork` is `9d54b1ba9`, 0 behind
 `origin/main` `479fb6157`; `copoka/pdfcraft#2` keeps code head `2d88e6cf8`; the pin
 (`apps/pdfcraft-web/Cargo.toml:32`) stays on `7666e2b1` because the rebased head is unpushed.
+
+## Increment 1.7: the upstream sync, and the fork gate that stopped answering (2026-12-09T02:44Z)
+
+`origin/main` `48e99a2f6` is merged into the truth branch: merge `8da3b18ab` on
+`collab/integration` `75219dc0`, thirteen conflicts resolved as "new upstream, our logic on
+top" — the ui-egui and platform files take the attachment-zone and Mark-of-the-Web work
+(#7888), i18n and the localization docs take upstream, the adapter, the three engine edits,
+the `xtask` layer entry and `docs/collab` come from the tree already rebased onto the same
+upstream commit. `Cargo.lock` is byte-identical to that head and no manifest differs from it,
+so nothing was left to re-resolve; `.github/workflows` keeps the parent's files (upstream added
+workflows the fork cannot carry without the `workflow` scope). Pushed FF to
+`copoka/pdfcraft collab/integration`, and the fork PR head `feat/collab-adapter-projection`
+points at the same commit, so PR #2 carries exactly the truth tree.
+
+The gate did not run. The fork's Actions are off: `POST .../actions/workflows/ci.yml/dispatches`
+answers `422 Actions has been disabled for this repository`, `/actions/permissions` still says
+enabled and a `PUT` of it returns `204` without effect, and the PR run `48191541370` (head
+`75800b6c0`, same tree) has sat queued since 23:57Z with zero jobs. Dispatch answers the same
+`422` for `copoka/cadcraft`, `gridcraft`, `photocraft`, `deckcraft` and works for `copoka/wordcraft`,
+so it is a GitHub-side block on those repos, not adapter work. Local stand-ins: `cargo fmt --all
+-- --check` clean and `cargo metadata --locked --no-deps` resolves all 40 members; a local
+build is impossible (1.8 GB free) and the host `agents` still refuses the key (item 33).
+
+Next: re-dispatch the gate when Actions answers again (queue item `pdfcraft-fork-actions-disabled`),
+then increment 2 (`DocSchema`/`HubAdapter`) when the RFC-0020 contracts PR opens.
