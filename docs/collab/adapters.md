@@ -296,3 +296,18 @@ Where the library is installed the whole startup check runs unchanged; no produc
 no assertion was dropped. The gate branch keeps the fork's `.github` exactly as it was, so the
 push needs no workflow scope; its code tree is `origin/main` `48e99a2f6` with only that test edit
 and these docs.
+
+### Increment 1.7 — the upstream sync
+
+The truth branch is rebased onto current upstream as a merge (`8da3b18ab` on `75219dc0`,
+`origin/main` `48e99a2f6`). The rule for the thirteen conflicted paths is one line: the new
+upstream wins wherever it rewrote the file, and our logic is re-applied on top from the tree
+that was already carried across the same upstream commit. That keeps "the adapter edits the
+document through the engine" unchanged while the desktop's attachment-zone handling (#7888)
+and the localization work stay as upstream wrote them. `.github/workflows` is deliberately not
+carried over: upstream added workflows the fork cannot push without the `workflow` scope, and
+no adapter behaviour lives in them.
+
+`Cargo.lock` needs no separate regeneration — the merged manifests are identical to the gated
+tree, and the lock is byte-identical to it. The fork gate (`cargo xtask ci` through
+`copoka/pdfcraft#2`) is what proves it once GitHub turns Actions back on for the fork.
