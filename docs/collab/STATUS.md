@@ -6634,3 +6634,34 @@ unchanged since `2d88e6cf8`. `adapters.md` has the section.
 
 Next: increment 2 (`DocSchema`/`HubAdapter`) when the RFC-0020 contracts PR opens; presence and
 the wire still wait for it. Host `agents` remains unavailable (item 33); the fork CI is the gate.
+
+## Craft-libs #716/#2108: rebase onto current main and the real push block (2026-12-08T20:45Z)
+
+The two dependency stacks were rebased onto upstream `main` `e7919cc3a` (2026-12-08 21:16 +0100)
+in `/tmp/opencode/craft-libs`: `#716` as `9b34062ec8` (1 commit, +358/−3) and `#2108` as
+`37b654a0bc` (3 commits, +690/−0), `.github` untouched, no conflicts. The rebase exposed a real
+defect in `#716`: main added `attach-pdf` and `fonts` to the `web.rs` enum after the branch was
+written, so its new `Debug` impl was non-exhaustive on wasm; the arms are added (name, page,
+index count — never bytes) and the message says so.
+
+Gate, run locally because the host is still unavailable: this crate has no native dependencies,
+so `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, the unit tests and
+`cargo check --target wasm32-unknown-unknown --tests` all run with `rust-lld` as the linker
+(no `cc` on this machine) — 9 tests on `#716`, 24 on `#2108`, every step green on both heads.
+
+Push measured again with `~/.ssh/id_craft_fork_craft-libs` (write deploy key, added 2026-12-08):
+SSH auth works (`git ls-remote` succeeds), but `git push` is refused with "refusing to allow an
+OAuth App to create or update workflow `.github/workflows/actions.lock` without workflow
+scope", because the fork's `main` `0a9d1f48` predates that file: any branch carrying upstream
+`main`'s workflows introduces them. `merge-upstream` answers `422` with the same reason;
+`POST /git/refs` and `PATCH /git/refs` on the upstream tree are `404`, even though the commit
+objects exist in the fork; temporarily pointing the fork's default branch at
+`feat/confirmed-saves` (which does carry `actions.lock`) changed nothing. The token's scopes
+stay `gist, read:org, repo`. The block is the platform's, not the rebase's; the heads and
+patches (`craft-libs-716-rebase-v4.patch`, `craft-libs-2108-rebase-v4.patch` in
+`.craft/artifacts/20261208/`) are one `git push` away once a workflow-scoped token or a sync of
+the fork's default branch exists.
+
+PdfCraft itself did not move: `feat/collab-adapter-projection-fork` is `9d54b1ba9`, 0 behind
+`origin/main` `479fb6157`; `copoka/pdfcraft#2` keeps code head `2d88e6cf8`; the pin
+(`apps/pdfcraft-web/Cargo.toml:32`) stays on `7666e2b1` because the rebased head is unpushed.

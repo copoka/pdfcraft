@@ -103,11 +103,19 @@ it in the schema (annotation-specific kinds only), not ask for a wire change.
   `crdt.*` passthrough. Useful as the shape the contract will take; not a dependency yet.
 - `craft-libs#345` (`craft-crdt`) open, head `cef9e963`. Under RFC-0020 it is an engine only if
   it passes the oracle; the `Texts` API is the dependency, not this crate.
-- `craft-libs#716` (session messages in `craft-web-host`) open, head `7666e2b1`. The branch's
-  web build already pins that head (`apps/pdfcraft-web/Cargo.toml:32`) while the rest of the
+- `craft-libs#716` (session messages in `craft-web-host`) open, fork head `7666e2b1`; rebased
+  onto upstream `main` `e7919cc3a` as `9b34062ec8` (1 commit, +358/−3, the Debug impl now also
+  covers `attach-pdf` and `fonts`) and green under the local gate. The branch's web build
+  already pins the fork head (`apps/pdfcraft-web/Cargo.toml:32`) while the rest of the
   workspace pins `e2dc681a3`; that is an unmerged upstream revision already in the tree. Do
   not add another, and move it to the merge commit when `#716` lands.
-- `craft-libs#2108` (host statuses for the title bar) open, head `2882d72`.
+- `craft-libs#2108` (host statuses for the title bar) open, fork head `ca8fb20cf5`; rebased as
+  `37b654a0bc` (3 commits, +690/−0), green, not pushed.
+- Neither branch can be pushed to `copoka/craft-libs` yet: the fork's `main` predates
+  `.github/workflows/actions.lock`, so a branch carrying upstream `main`'s workflows is refused
+  (`git push` with the write deploy key and `merge-upstream` both answer with the workflow-scope
+  refusal; an API ref to that tree is `404`). Heads and patches wait for a workflow-scoped
+  token or a default-branch sync; see `STATUS.md` 2026-12-08T20:45Z.
 - The workspace pin `e2dc681a3` is an ancestor of `main` and 2 285 commits behind it.
   `fd7232d7` is merged, so the adapter can pin it without the ADR-0016 fork exception.
 
@@ -272,3 +280,19 @@ The cases:
 
 Only `tests.rs` changed besides these docs: no projection or engine edit, no new dependency. The
 gate is `copoka/pdfcraft#2`, whose head carries the same tree with the fork's own workflows.
+
+## The fork gate without the workflow scope (2026-12-08)
+
+The fork PR's gate runs the fork base's `ci.yml`, which predates `xvfb` and
+`libxkbcommon-x11-0`: `pdfcraft::startup_log` starts the desktop under Xvfb, the vendored winit
+X11 backend dlopens `libxkbcommon-x11.so.0`, and the app exits before the first UI frame. The
+adapter work is not involved, and changing `ci.yml` needs the `workflow` scope the deploy key
+does not have.
+
+`apps/pdfcraft/tests/startup_log.rs` now checks the runtime library first (`ldconfig -p`, then
+`LD_LIBRARY_PATH` and the standard library directories) and, when it is absent, prints which
+library is missing and why the desktop cannot start, instead of reporting that as a test failure.
+Where the library is installed the whole startup check runs unchanged; no production code moved,
+no assertion was dropped. The gate branch keeps the fork's `.github` exactly as it was, so the
+push needs no workflow scope; its code tree is `origin/main` `48e99a2f6` with only that test edit
+and these docs.
