@@ -6688,5 +6688,7 @@ so it is a GitHub-side block on those repos, not adapter work. Local stand-ins: 
 -- --check` clean and `cargo metadata --locked --no-deps` resolves all 40 members; a local
 build is impossible (1.8 GB free) and the host `agents` still refuses the key (item 33).
 
-Next: re-dispatch the gate when Actions answers again (queue item `pdfcraft-fork-actions-disabled`),
-then increment 2 (`DocSchema`/`HubAdapter`) when the RFC-0020 contracts PR opens.
+Next: re-dispatch the gate when Actions answers again (queue item
+`pdfcraft-fork-actions-disabled`); nothing in the merged tree has been compiled since upstream
+moved, so the first green run is the proof. Then increment 2 (`DocSchema`/`HubAdapter`) when the
+RFC-0020 contracts PR opens.
