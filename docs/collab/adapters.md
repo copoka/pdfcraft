@@ -311,3 +311,13 @@ no adapter behaviour lives in them.
 `Cargo.lock` needs no separate regeneration — the merged manifests are identical to the gated
 tree, and the lock is byte-identical to it. The fork gate (`cargo xtask ci` through
 `copoka/pdfcraft#2`) is what proves it once GitHub turns Actions back on for the fork.
+
+### The 2026-12-11 drift
+
+Upstream moved to `98d7fafd3`; the truth branch merges it as `bf5ebef58`, 0 behind and 11
+ahead. The only conflict is `.github/workflows/release.yml`, resolved to the truth version so
+the fork keeps its own workflows and the push needs no `workflow` scope; every other path,
+`Cargo.lock` included (upstream's `ecdsa`/`elliptic-curve`/`p521` bumps), merges without a
+hand edit. The adapter, the engine and the server crates are untouched by the merge; the host
+`agents` gate (`fmt`, `metadata --locked`, `cargo xtask ci`) and the journal entry are in
+`STATUS.md`.
