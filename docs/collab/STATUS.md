@@ -6696,33 +6696,30 @@ RFC-0020 contracts PR opens.
 ## The 2026-12-11 drift: `origin/main` `98d7fafd3` (2026-12-11T20:20Z)
 
 `origin/main` moved 35 commits past the base of the 1.7 merge, to `98d7fafd3` (#9645 and the
-macOS nightly packaging). The truth branch merges it as `bf5ebef58` on `fdd6b5384`: 0 behind,
-11 ahead. One path conflicts, `.github/workflows/release.yml`, and takes the truth version, so
-the fork keeps its workflows and the push needs no `workflow` scope; the file is byte-identical
-to the pre-merge head. Every other path, `Cargo.lock` included, merged without a hand edit: the
-lock carries upstream's `ecdsa` 0.17.1, `elliptic-curve` 0.14.3 and `p521` 0.14.1 bumps and
-resolves under `metadata --locked`. No adapter, engine or server edit is touched by the merge;
-the 32 changed files are upstream's (macOS packaging, the agents CLI, ui-egui).
+macOS nightly packaging), then one more (#9409, `packaging/macos/package.sh`). The truth branch
+merges them as `bf5ebef58` and `fa6a08992` on `fdd6b5384`: 0 behind, 14 ahead. One path
+conflicts, `.github/workflows/release.yml`, and takes the truth version, so the fork keeps its
+workflows and the push needs no `workflow` scope; the file is byte-identical to the pre-merge
+head. Everything else, `Cargo.lock` included, merges without a hand edit: the lock carries
+upstream's `ecdsa` 0.17.1, `elliptic-curve` 0.14.3 and `p521` 0.14.1 bumps and resolves under
+`metadata --locked`. No adapter, engine or server edit is touched; the changed files are
+upstream's (macOS packaging, the agents CLI, ui-egui).
 
-Gate on the host `agents` (the key answers again since 16:33Z; the tree was synced from
-`bf5ebef58`): `cargo fmt --all -- --check` clean, `cargo metadata --locked --no-deps` OK,
+Gate on the host `agents` (the key answers again since 16:33Z; the tree synced from truth):
+`cargo fmt --all -- --check` clean, `cargo metadata --locked --no-deps` OK,
 `cargo test -p pdfcraft-collab-adapter` 25 of 25, `cargo clippy -p pdfcraft-collab-adapter -p
-pdfcraft-engine --all-targets --no-deps -- -D warnings` green. `cargo xtask ci` passes 9 of 11
-steps; the two reds are host-environment and do not involve adapter code. Workspace `clippy`
-stops on upstream's `crates/render/src/text/layout.rs:291` (`needless_borrows_for_generic_args`
-under stable 1.99.1; the line is identical to `origin/main`). The workspace test run fails only
+pdfcraft-engine --all-targets --no-deps -- -D warnings` green. `cargo xtask ci` passes 9 of 11;
+both reds are host environment, not adapter code: workspace `clippy` stops on upstream's
+`crates/render/src/text/layout.rs:291` (`needless_borrows_for_generic_args`, stable 1.99.1; the
+line is identical to `origin/main`), and the tests fail only
 `platform::open_worker::tests::file_open_converts_an_office_document_on_the_worker`, whose CI
-path asserts "LibreOffice isn't installed" — this host has LibreOffice, a path upstream CI never
-runs. With `CRAFT_I18N_DIR` at the pinned `866aff71` and `CRAFT_FONTS_DIR` set, the other 45
-test binaries are green, including the stamp and signature-language cases (queue item
+path asserts "LibreOffice isn't installed" — this host has LibreOffice. With `CRAFT_I18N_DIR` at
+the pinned `866aff71` and `CRAFT_FONTS_DIR` the other 45 test binaries are green (queue item
 `pdfcraft-host-gate-env-20261211`).
+Pushed FF to `copoka/pdfcraft collab/integration`; the fork PR head `feat/collab-adapter-projection`
+moved with it, so `copoka/pdfcraft#2` carries the truth tree; Fork Actions still answer `422` to
+the one dispatch attempt (item `pdfcraft-fork-actions-disabled`). House rules: upstream-ready `chore/app-agents-bb36ef2-upstream` is rebased onto `9ecd4fcfa`
+(`090bc3d89`, 0 behind, merge-tree rc 0); the patch is in `.craft/artifacts/20261211/`.
 
-Pushed FF to `copoka/pdfcraft collab/integration`; the fork PR head
-`feat/collab-adapter-projection` moved to the same commit, so `copoka/pdfcraft#2` carries exactly
-the truth tree. Fork Actions still answer `422 Actions has been disabled` to the one dispatch
-attempt of this pass. House rules: upstream-ready `chore/app-agents-bb36ef2-upstream` is rebased
-onto `98d7fafd3` (`e85d830f6`, 0 behind, merge-tree rc 0, block body = canon `bb36ef2`); the
-patch is in `.craft/artifacts/20261211/`.
-
-Next: increment 2 (`DocSchema`/`HubAdapter`) when the RFC-0020 contracts PR opens; until then
-the drift check and the host gate keep the truth green.
+Next: increment 2 (`DocSchema`/`HubAdapter`) when the RFC-0020 contracts PR opens; until then the
+drift check and the host gate keep the truth green.

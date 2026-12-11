@@ -315,7 +315,7 @@ tree, and the lock is byte-identical to it. The fork gate (`cargo xtask ci` thro
 ### The 2026-12-11 drift
 
 Upstream moved to `98d7fafd3`; the truth branch merges it as `bf5ebef58`, 0 behind and 11
-ahead. The only conflict is `.github/workflows/release.yml`, resolved to the truth version so
+ahead, then one commit further (#9409) as `fa6a08992`. The only conflict is `.github/workflows/release.yml`, resolved to the truth version so
 the fork keeps its own workflows and the push needs no `workflow` scope; every other path,
 `Cargo.lock` included (upstream's `ecdsa`/`elliptic-curve`/`p521` bumps), merges without a
 hand edit. The adapter, the engine and the server crates are untouched by the merge; the host
