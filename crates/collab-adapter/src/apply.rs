@@ -52,6 +52,8 @@ pub enum AdapterError {
     Open(String),
     #[error("the document is encrypted; a collaboration session opens only an unencrypted PDF")]
     Encrypted,
+    #[error("the live session refused: {0}")]
+    Live(String),
 }
 
 /// What an applied change leaves for the room: the `/NM` it wrote, the copy a delete kept, the

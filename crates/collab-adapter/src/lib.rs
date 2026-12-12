@@ -29,11 +29,13 @@
 
 pub mod apply;
 pub mod change;
+pub mod hub;
 pub mod schema;
 pub mod view;
 
 pub use apply::{Access, AdapterError, Applied, PdfAdapter};
 pub use change::{ChangeClass, Mark, PdfChange, StyleOverride};
+pub use hub::{DocSchema, HubAdapter, MERGE_KIND, PAGE_TREE_SCOPE, PdfSession};
 pub use schema::{Bound, Kind, PdfSchema, Property, Unit};
 pub use view::{AnnotationNode, FieldNode, OutlineNode, PageNode, PdfView};
 

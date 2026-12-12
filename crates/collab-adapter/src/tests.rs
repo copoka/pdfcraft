@@ -11,12 +11,18 @@
 
 use std::sync::Arc;
 
+use craft_live::{
+    Body, DocumentId, ElementId, Frame, Join, JoinRequest, MockHub, ReplicaId, Role, Scope, Sequence, Session as LiveSession, SessionError, TextOp,
+    Texts,
+};
 use pdfcraft_engine::{Markup, NoteIcon, ReviewState, Session};
 use pdfcraft_render::LinkTarget;
 use pdfcraft_testkit::Pdf;
 
 use crate::apply::{Access, AdapterError, PdfAdapter};
 use crate::change::{Mark, PdfChange, StyleOverride};
+use crate::hub::{DocSchema, HubAdapter, PAGE_TREE_SCOPE, PdfSession};
+use crate::schema::PdfSchema;
 
 /// A small PDF with `pages` pages, each showing `Page N`.
 fn fixture(pages: usize) -> Vec<u8> {
@@ -674,4 +680,130 @@ fn a_commit_keeps_links_and_bookmarks() {
         document.info.annotations.iter().any(|annotation| annotation.name.as_deref() == Some("ada-1")),
         "the comment is in the commit beside the link and the bookmarks"
     );
+}
+
+// ── increment 2: the RFC-0020 contract seams over `craft-live` ─────────────────
+
+/// A participant on the shared in-process relay, joined through `PdfSession`.
+fn live_session(hub: &Arc<MockHub>, access: Access, display: &str, join: Join) -> PdfSession<MockHub> {
+    PdfSession::join(Arc::clone(hub), DocumentId::new("file-1"), display, access, join).expect("the session joins")
+}
+
+#[test]
+fn two_clients_converge_through_the_contract_session() {
+    let hub = Arc::new(MockHub::new());
+    let mut author = live_session(&hub, Access::Edit, "ada", Join::New);
+    let mut replica = open(1);
+
+    let add = note("ada-1", "hello", "ada");
+    let first = author.submit(add.clone()).expect("the session sequences the comment");
+    assert_eq!(first, Sequence(1));
+    replica.apply(add).expect("the author applies its accepted change");
+
+    let rotate = PdfChange::RotatePage { page: 0, degrees: 90 };
+    let second = author.submit(rotate.clone()).expect("the session sequences the rotation");
+    assert_eq!(second, Sequence(2));
+    replica.apply(rotate).expect("the accepted rotation");
+    assert_eq!(author.sequence(), Sequence(2));
+
+    // A late peer joins at the persistent counter and replays the tail it missed.
+    let late = live_session(&hub, Access::Edit, "bo", Join::New);
+    assert_eq!(late.tail().len(), 2);
+    let mut late_doc = open(1);
+    assert_eq!(late.replay(&mut late_doc).expect("the tail replays"), 2);
+    assert_eq!(replica.view().pages, late_doc.view().pages);
+    assert_eq!(names(&replica), names(&late_doc));
+    assert_eq!(late_doc.view().page(0).map(|page| page.rotation), Some(90));
+}
+
+#[test]
+fn the_page_tree_scope_serialises_structural_changes() {
+    let hub = Arc::new(MockHub::new());
+    let ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let mut bo = live_session(&hub, Access::Edit, "bo", Join::New);
+    let document = DocumentId::new("file-1");
+    let scope = Scope::new(PAGE_TREE_SCOPE);
+
+    // The first client holds the tree; the second's ordered change is refused, not queued.
+    hub.acquire(&document, ada.session(), &scope, 30_000).expect("the page tree is locked");
+    assert!(matches!(bo.submit(PdfChange::RotatePage { page: 0, degrees: 90 }), Err(AdapterError::Conflict(_))));
+    hub.release(&document, ada.session(), &scope).expect("the tree is released");
+    bo.submit(PdfChange::RotatePage { page: 0, degrees: 90 }).expect("the ordered change goes once the tree is free");
+}
+
+#[test]
+fn roles_are_enforced_before_the_session_accepts_a_change() {
+    let hub = Arc::new(MockHub::new());
+    let mut viewer = live_session(&hub, Access::View, "cy", Join::New);
+    assert!(matches!(viewer.submit(note("cy-1", "x", "cy")), Err(AdapterError::Forbidden)));
+
+    // The contract enforces the same role one layer down.
+    let document = DocumentId::new("file-1");
+    let request = JoinRequest { display: "di".to_owned(), role: Role::View, resume: Join::New };
+    let joined = hub.join(&document, &request).expect("a viewer joins");
+    let body = PdfSchema.body(&note("di-1", "x", "di")).expect("the schema writes a body");
+    assert!(matches!(hub.submit(&document, &joined.session, body), Err(SessionError::ReadOnly)));
+
+    // A commenter may comment but not restructure or fill a form.
+    let mut commenter = live_session(&hub, Access::Comment, "bo", Join::New);
+    commenter.submit(note("bo-1", "agreed", "bo")).expect("a commenter may comment");
+    assert!(matches!(commenter.submit(PdfChange::RotatePage { page: 0, degrees: 90 }), Err(AdapterError::Forbidden)));
+    assert!(matches!(
+        commenter.submit(PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned(), expect: None }),
+        Err(AdapterError::Forbidden)
+    ));
+}
+
+#[test]
+fn presence_reaches_peers_without_touching_the_document() {
+    let hub = Arc::new(MockHub::new());
+    let ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let cy = live_session(&hub, Access::View, "cy", Join::New);
+
+    ada.publish("page", b"3".to_vec()).expect("presence publishes");
+    cy.publish("cursor", b"1".to_vec()).expect("a viewer may publish presence");
+    let peers = cy.peers().expect("the snapshot reads");
+    let seen: Vec<(&str, &str)> = peers.iter().map(|entry| (entry.peer.display.as_str(), entry.kind.as_str())).collect();
+    assert!(seen.contains(&("ada", "page")), "the editor's page is visible: {seen:?}");
+    assert!(seen.contains(&("cy", "cursor")), "the viewer's cursor is visible: {seen:?}");
+}
+
+#[test]
+fn a_comment_body_has_a_text_id_on_the_contract() {
+    let hub = Arc::new(MockHub::new());
+    let ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let change = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "hi".to_owned(), expect: None };
+    let id = PdfSchema.text_id(&change).expect("a comment body is a text");
+    assert_eq!(id.as_str(), "text:annotation:ada-1");
+    ada.create_text(&change).expect("the text is created").expect("a comment body has a text id");
+
+    // The engine behind `Texts` takes a causal operation and the adapter reads the text back.
+    let document = DocumentId::new("file-1");
+    hub.apply(&document, &id, &TextOp::Insert { id: ElementId { replica: ReplicaId(1), counter: 0 }, after: None, text: 'h' })
+        .expect("the engine takes an insert");
+    assert_eq!(ada.text(&change).expect("the text reads").as_deref(), Some("h"));
+    assert_eq!(ada.text(&note("x", "y", "z")).expect("not a text"), None);
+}
+
+#[test]
+fn every_change_round_trips_through_the_contract_body() {
+    let changes = vec![
+        note("ada-1", "hello", "ada"),
+        PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "hello".to_owned(), expect: None },
+        PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned(), expect: None },
+        PdfChange::RotatePage { page: 0, degrees: 90 },
+        PdfChange::InsertPage { at: 1, copy: b"%PDF-1.7\n".to_vec() },
+        PdfChange::DeleteAnnotation { name: "ada-1".to_owned() },
+    ];
+    for change in changes {
+        let body = PdfSchema.body(&change).expect("the schema writes a body");
+        let back = PdfSchema.change(&body).expect("the schema reads its own body");
+        assert_eq!(back, change);
+    }
+
+    // A body from another kind or an opaque frame is refused, never guessed at.
+    let foreign = Body::Crdt { kind: "craft.text".to_owned(), payload: b"{}".to_vec() };
+    assert!(matches!(PdfSchema.change(&foreign), Err(AdapterError::Unsupported(_))));
+    let frame = Body::Frame(Frame::new(b"x".to_vec()));
+    assert!(matches!(PdfSchema.change(&frame), Err(AdapterError::Unsupported(_))));
 }

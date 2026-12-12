@@ -1850,6 +1850,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-live"
+version = "0.1.0"
+source = "git+https://github.com/copoka/craft-libs?rev=bd573ed6ab04b057d404bc99ec2ea3a67c9ec2da#bd573ed6ab04b057d404bc99ec2ea3a67c9ec2da"
+
+[[package]]
 name = "craft-markdown"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=9888a585552d872ec94734daf064f96a0a25c41e#9888a585552d872ec94734daf064f96a0a25c41e"
@@ -6297,6 +6302,7 @@ dependencies = [
 name = "pdfcraft-collab-adapter"
 version = "0.23.1"
 dependencies = [
+ "craft-live",
  "pdfcraft-cos",
  "pdfcraft-engine",
  "pdfcraft-render",
