@@ -6917,3 +6917,33 @@ adapter and `pdfcraft-ui-egui` (`-D warnings`), `test -p pdfcraft-ui-egui --test
 
 Next: wire `CabinetLink` into the hosted session's Save (the app-side caller keeps the commit lock
 and the publication queue), and move the pin to #8139's merge commit when it lands.
+
+## Increment 1.13: the app's Save is the cabinet's commit (2026-12-12)
+
+`crates/collab-adapter/src/commit.rs` adds `SessionSave`: the caller's half of `adapters.md` §5 as
+the app uses it. It owns the `CabinetLink` and is `&mut` (the short commit lock), keeps a
+retryable failure's base in a one-ahead queue (the publication queue) and replays the same bytes on
+`retry()`, so a lost answer is one version and a newer Save never overtakes the unanswered base; a
+`409` empties the queue and is `conflict()`, the link unnumbered, so the room stays dirty;
+`from_copy` is the restart that read `CABINET`; `Cabinet for Box<dyn Cabinet>` passes the
+transport the app has at run time.
+
+In `pdfcraft-ui-egui`, `DocView` gains `attach_cabinet`/`attach_cabinet_from_copy` (and
+`cabinet()`), and a hosted session's File › Save commits the document's bytes instead of writing a
+file: `committed` marks it saved, a `409` is the view's `save_conflict()` and the dirty mark stays.
+Save As/Copy stay ordinary saves; a document without a cabinet is unchanged. `room_tick` probes a
+waiting publication every eight room ticks (2 s), and a retried publication leaves the local dirty
+mark alone — the next Save publishes the newest base.
+
+Gate on `agents` (`CRAFT_I18N_DIR`, `CRAFT_FONTS_DIR`, `umask 022`): `fmt --all -- --check` clean,
+`metadata --locked` OK, `test -p pdfcraft-collab-adapter` 54 of 54, `clippy` green for the adapter
+and `pdfcraft-ui-egui` (all targets, `-D warnings`), `test -p pdfcraft-ui-egui --test it` 1722 of
+1722 (9 ignored), including `a_hosted_session_save_commits_to_the_cabinet` (Save reaches the
+cabinet's callback, no file and no picker, the link advances) and
+`a_stale_etag_leaves_the_room_dirty_and_a_save_conflict` (the `409` keeps the room dirty, records
+the conflict, publishes nothing, and does not renumber the file). `.github` and the `bd573ed6` pin
+are untouched; `origin/main` is 0 behind.
+
+Next: take the session's base from the room's replica rather than the window's build (the adapter's
+`PdfAdapter::save` is already the room's base) when the app's edit path joins the session, and move
+the pin to `#8139`'s merge commit when it lands.

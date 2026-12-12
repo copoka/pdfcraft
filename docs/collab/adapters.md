@@ -513,3 +513,34 @@ the adapter and `pdfcraft-ui-egui` (all targets, `-D warnings`), `test -p pdfcra
 it` 1720 of 1720 (9 ignored; the `--lib` red is the known host `open_worker` LibreOffice case),
 `cargo xtask layers` OK (40 crates) and the xtask suite 76 of 76. `.github` and the `bd573ed6` pin
 are untouched; `origin/main` is 0 behind.
+
+## Increment 1.13: the app's Save is the cabinet's commit (2026-12-12)
+
+`crates/collab-adapter/src/commit.rs` gains `SessionSave`, the caller's half of §5 as the app uses
+it. It owns a `CabinetLink` and is `&mut`, so one caller publishes a file's base at a time (the
+short commit lock); a retryable failure keeps its base in a one-ahead queue (the publication
+queue) and `retry()` replays the same bytes, so a lost answer is one version, not two, and a newer
+Save waits behind the unanswered base instead of overtaking it. A `409` empties the queue — the
+same `expectedVersion` cannot succeed until the operator resolves the cabinet's copy — and
+`conflict()` is what the interface shows; the link's version and etag do not move on a refusal, so
+the room stays dirty. `from_copy` is the restart that read `CABINET`: the next commit replaces
+that copy. `Cabinet for Box<dyn Cabinet>` lets the app pass the transport it has at run time.
+
+In the app, `DocView` gains `attach_cabinet`/`attach_cabinet_from_copy` (and `cabinet()` for the
+embedding page): a hosted session's File › Save now commits the document's bytes instead of
+writing a file, marks the document saved only on `committed`, and records a `409` as the view's
+save conflict (`save_conflict()`) without clearing the dirty mark. Save As and Save a Copy stay
+ordinary saves, and a document with no cabinet attached is exactly as before. `room_tick` probes a
+waiting publication every eight presence reads (2 s at 250 ms), so a cabinet that was down when
+Save ran is asked again; a retried publication does not clear the local dirty mark, because the
+document may have moved past the queued base — the next Save publishes the newest one.
+
+Gate on `agents`: `fmt --all -- --check` clean, `metadata --locked` OK, `test -p
+pdfcraft-collab-adapter` 54 of 54 (six new cases: the Save→callback→committed path with the next
+commit naming the previous etag, the room's base reaching the cabinet and reading back, the stale
+etag leaving the room dirty and the link unnumbered, a retry replaying the lost idempotency key
+with the newest base behind it, the restart from `CABINET`, and an idle retry), `clippy` green for
+the adapter and `pdfcraft-ui-egui` (all targets, `-D warnings`), `test -p pdfcraft-ui-egui --test
+it` 1722 of 1722 (9 ignored) including the two new UI cases (Save commits and writes no file; a
+stale etag leaves the room dirty, records the conflict and publishes nothing). `.github` and the
+`bd573ed6` pin are untouched; `origin/main` is 0 behind.
