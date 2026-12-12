@@ -7158,3 +7158,34 @@ during the pass); the fork `ci.yml` dispatch still answers `422 Actions has been
 
 Next: mount `Control` behind the daemon's room loop (the socket/host-bridge app is still on
 `feature/realtime-collaboration`) and move the pin when `#8139` lands (still OPEN, 2026-12-12).
+
+## Increment 1.21: the room loop over the control plane (2026-12-12)
+
+`crates/collab-adapter/src/room.rs` is the daemon's loop as an adapter object: `RoomLoop` owns the
+authoritative `PdfAdapter` and the `Control` from 1.20, and its transport is the `RoomLink` seam
+(`next`/`send`), so a WebSocket server, the browser's host bridge and a test drive the same loop.
+`Inbound` carries a join, one submission with the actor's role and acceptance time, a commit, a
+publication retry and an operator's resolution; `Outbound` answers with the join's base and tail,
+the accepted version and the publication a forced commit caused.
+
+The order is the old daemon's: role, bounds, the document, then the journal — a change that fails
+before the record leaves the document unchanged, and a record that fails after the apply poisons
+the room rather than acknowledging an edit a restart would lose. A commit writes the replica's own
+bytes as the base at the last accepted version, truncates the journal and queues the base under the
+lock, then publishes after it; the queue, a `409` and a resolution are 1.20's. The forced-commit
+policy is ops, bytes and idle (`CommitPolicy`, defaults 2000 / 8 MiB / 300 s, `0` off), time-free:
+a message carries its acceptance time and the transport calls `tick(now_ms)` on its timer. A join
+reads the store, so it is exactly the base and tail a restart replays; `open` without a base seeds
+from a file the cabinet already holds at version 0 with that copy's etag, and a base ahead of
+`CABINET` is queued and `resume` republishes it with the interrupted attempt's key.
+
+Tests: adapter 85/85 (a change journaled before the answer and replayed after a restart, a late
+joiner's base plus tail, a forced commit that publishes and reopens clean, a role refused before
+the document changes, a lost publication republished on the reconnect with one key, the idle tick,
+a conflicted room that keeps accepting until the copy is resolved, a scripted link served in
+order). Gate on `agents` (`CRAFT_I18N_DIR`, `CRAFT_FONTS_DIR`): fmt and `metadata --locked` clean,
+clippy `-D warnings` for the adapter and ui-egui, `cargo xtask layers` 40 crates OK. `.github` and
+the `bd573ed6` pin are untouched; `origin/main` `217586c32` is merged (`0` behind).
+
+Next: the app's own room loop on the socket/host bridge (the desktop and browser hosts implement
+`RoomLink`), then the pin move when `#8139` lands (still OPEN).

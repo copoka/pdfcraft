@@ -728,3 +728,31 @@ unchanged.
 
 Next: the daemon's room loop over `Control` (socket or host bridge) and the pin move when `#8139`
 lands.
+
+## Increment 1.21: the room loop over the control plane (2026-12-12)
+
+`crates/collab-adapter/src/room.rs` drives 1.20's control plane: `RoomLoop` holds the authoritative
+replica, the `Control` and the next version, and the transport is the `RoomLink` trait — `next`
+returns the messages it has now, `send` takes the answer — so the socket server, the host bridge
+and a test script are the same loop. `Inbound` is a join, a submission (`actor`, `Access`, the
+boxed `PdfChange` and the room's acceptance time), a commit, a publication retry or a resolution;
+`Outbound` is the join's `JoinAnswer` (version, epoch, base, tail), an accepted version with the
+publication a forced commit caused, a publication, a resolution or a refusal.
+
+The loop keeps 1.19's role rule and `PdfChange::check` before the document, applies, then records
+and syncs the journal before the acknowledgement; a record that fails after the apply poisons the
+room (later submissions are refused) instead of acknowledging an edit a restart would lose. The
+commit is `Control::commit` under the lock and `Control::publish` after it; `commit_now` resets the
+journal counters only once the base is written, so a retryable publication failure is the queue's,
+not the journal's. `CommitPolicy` (ops 2000, bytes 8 MiB, idle 300 s; `0` off) is time-free: the
+message carries `ms`, and `tick(now_ms)` is the transport's timer. `open` seeds a base-less room
+from a cabinet file at version 0 with that etag (the first commit replaces that copy; the seed is
+never published) and `resume` publishes a base a restart found ahead of `CABINET`.
+
+Tests: adapter 85/85 — journal-before-answer and replay, the late joiner, the forced commit and
+reopen, the role refusal, the lost publication republished with one idempotency key, the idle tick,
+the conflict that keeps accepting until resolved, and the scripted link. Gate on `agents`: fmt and
+`metadata --locked` clean, clippy `-D warnings` for the adapter and ui-egui, `xtask layers` 40 OK.
+`.github` and the `bd573ed6` pin untouched; `origin/main` `217586c32` merged.
+
+Next: the desktop and browser hosts implement `RoomLink`; the pin moves when `#8139` lands.
