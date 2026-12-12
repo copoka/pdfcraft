@@ -25,6 +25,9 @@
 //!   snapshot a `PdfSession` folds into `Room { me, peers }` (increment 1.9).
 //! - [`transport`] — the app-side driver: `RoomPump` announces the page the reader turns to and
 //!   reads the room on a fixed cadence, feeding the presence pane from a joined session.
+//! - [`commit`] — the cabinet's commit: the callback body `{fileId, bytes, sha256, version,
+//!   expectedVersion}`, the `committed {version, etag}` answer, a stale etag as `409`, and the
+//!   [`CabinetLink`](commit::CabinetLink) that keeps the etag the cabinet has (increment 1.12).
 //!
 //! Two properties are the whole `Texts` surface here (adapters.md §3): a comment body
 //! (`annotation.set_contents`) and a form-field value (`field.set_value`). Both are edited through
@@ -37,6 +40,7 @@
 
 pub mod apply;
 pub mod change;
+pub mod commit;
 pub mod hub;
 pub mod presence;
 pub mod schema;
@@ -46,6 +50,7 @@ pub mod view;
 
 pub use apply::{Access, AdapterError, Applied, PdfAdapter};
 pub use change::{ChangeClass, Mark, PdfChange, StyleOverride};
+pub use commit::{Cabinet, CabinetError, CabinetLink, CommitRequest, Committed, sha256};
 pub use hub::{DocSchema, HubAdapter, MERGE_KIND, PAGE_TREE_SCOPE, PdfSession, TextEdit};
 pub use presence::{PAGE_KIND, PageSelection, Room, RoomPeer};
 pub use schema::{Bound, Kind, PdfSchema, Property, Unit};

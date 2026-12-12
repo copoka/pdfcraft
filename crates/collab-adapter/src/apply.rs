@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::change::{Mark, PdfChange, StyleOverride};
 use crate::schema::{Kind, MAX_PAGE_COPY_BYTES, PdfSchema, Property, Unit};
+use crate::text::TextTarget;
 use crate::view::PdfView;
 
 /// What the session lets this participant do. A viewer is refused at command entry, not only in
@@ -28,6 +29,30 @@ pub enum Access {
     View,
     Comment,
     Edit,
+}
+
+impl Access {
+    /// May this role submit `change`? One rule covers both classes: a viewer may change nothing,
+    /// a commenter is held to annotation changes (merge-class, but not a form value), and an
+    /// editor may write either class. The structural path is a change like any other here; the
+    /// page-tree scope orders it, it does not widen the role.
+    pub fn may_change(&self, change: &PdfChange) -> bool {
+        match self {
+            Self::View => false,
+            Self::Comment => change.is_annotation(),
+            Self::Edit => true,
+        }
+    }
+
+    /// May this role edit the text behind a whole-string property? A commenter may edit a comment
+    /// body and nothing else; a viewer may not move a character.
+    pub fn may_edit(&self, target: &TextTarget) -> bool {
+        match self {
+            Self::View => false,
+            Self::Comment => target.is_annotation(),
+            Self::Edit => true,
+        }
+    }
 }
 
 /// Why a change was refused. A refusal is always before the document changes.
@@ -129,9 +154,9 @@ impl PdfAdapter {
     }
 
     /// A participant's own change: a viewer is refused before anything is resolved, and a
-    /// commenter is held to annotation changes.
+    /// commenter is held to annotation changes ([`Access::may_change`]).
     pub fn submit(&mut self, access: Access, change: PdfChange) -> Result<Applied, AdapterError> {
-        if access == Access::View || (access == Access::Comment && !change.is_annotation()) {
+        if !access.may_change(&change) {
             return Err(AdapterError::Forbidden);
         }
         self.apply(change)

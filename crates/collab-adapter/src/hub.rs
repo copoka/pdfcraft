@@ -191,7 +191,7 @@ impl<H: LiveSession + Presence + Texts> PdfSession<H> {
 
     /// A viewer is refused before any relay call, and a commenter may address only an annotation.
     fn writable(&self, target: &TextTarget) -> Result<(), AdapterError> {
-        if self.access == Access::View || (self.access == Access::Comment && !target.is_annotation()) {
+        if !self.access.may_edit(target) {
             return Err(AdapterError::Forbidden);
         }
         Ok(())
@@ -268,7 +268,7 @@ impl<H: LiveSession + Presence + Texts> HubAdapter for PdfSession<H> {
     }
 
     fn submit(&mut self, change: PdfChange) -> Result<Sequence, AdapterError> {
-        if self.access == Access::View || (self.access == Access::Comment && !change.is_annotation()) {
+        if !self.access.may_change(&change) {
             return Err(AdapterError::Forbidden);
         }
         if matches!(&change, PdfChange::SetAnnotationContents { .. } | PdfChange::SetFieldValue { .. }) {

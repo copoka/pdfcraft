@@ -6302,12 +6302,14 @@ dependencies = [
 name = "pdfcraft-collab-adapter"
 version = "0.23.1"
 dependencies = [
+ "base64 0.23.1",
  "craft-live",
  "pdfcraft-cos",
  "pdfcraft-engine",
  "pdfcraft-render",
  "pdfcraft-testkit",
  "serde_json",
+ "sha2 0.11.1",
  "thiserror 2.0.21",
 ]
 

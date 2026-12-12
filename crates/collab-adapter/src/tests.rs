@@ -11,6 +11,8 @@
 
 use std::sync::Arc;
 
+use base64::Engine as _;
+
 use craft_live::{
     Body, DocumentId, ElementId, Entry, Frame, Join, JoinRequest, MockHub, ReplicaId, Role, Scope, Sequence, Session as LiveSession, SessionError,
     TextOp, Texts,
@@ -21,6 +23,7 @@ use pdfcraft_testkit::Pdf;
 
 use crate::apply::{Access, AdapterError, PdfAdapter};
 use crate::change::{Mark, PdfChange, StyleOverride};
+use crate::commit::{Cabinet, CabinetError, CabinetLink, CommitRequest, Committed, sha256};
 use crate::hub::{DocSchema, HubAdapter, PAGE_TREE_SCOPE, PdfSession};
 use crate::presence::{PAGE_KIND, PageSelection};
 use crate::schema::PdfSchema;
@@ -1006,4 +1009,147 @@ fn every_change_round_trips_through_the_contract_body() {
     assert!(matches!(PdfSchema.change(&foreign), Err(AdapterError::Unsupported(_))));
     let frame = Body::Frame(Frame::new(b"x".to_vec()));
     assert!(matches!(PdfSchema.change(&frame), Err(AdapterError::Unsupported(_))));
+}
+
+// ── increment 1.12: the cabinet's commit and the role rule ──────────────────
+
+/// A cabinet that answers like the contract: an accepted commit becomes the copy it holds, and a
+/// commit that names another etag is stale.
+#[derive(Default)]
+struct FakeCabinet {
+    held: Option<Committed>,
+    received: Vec<CommitRequest>,
+}
+
+impl FakeCabinet {
+    /// A cabinet that already holds another copy under `etag`.
+    fn holding(etag: &str) -> Self {
+        Self { held: Some(Committed { version: 4, etag: etag.to_owned() }), received: Vec::new() }
+    }
+}
+
+impl Cabinet for FakeCabinet {
+    fn commit(&mut self, request: &CommitRequest) -> Result<Committed, CabinetError> {
+        let actual = self.held.as_ref().map(|committed| committed.etag.clone());
+        if actual.as_deref() != request.expected.as_deref() {
+            return Err(CabinetError::Stale { expected: request.expected.clone(), actual: actual.unwrap_or_default() });
+        }
+        self.received.push(request.clone());
+        let committed = Committed { version: request.version, etag: sha256(&request.bytes) };
+        self.held = Some(committed.clone());
+        Ok(committed)
+    }
+}
+
+#[test]
+fn the_callback_carries_the_bytes_and_the_expected_etag() {
+    let bytes = b"%PDF-1.7 first".to_vec();
+    let request = CommitRequest::new("file-1", 1, Some("etag-0".to_owned()), bytes.clone());
+    assert_eq!(request.idempotency_key(), format!("file-1:1:{}", sha256(&bytes)));
+
+    let body = request.callback();
+    assert_eq!(body["fileId"], "file-1");
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["sha256"], sha256(&bytes));
+    assert_eq!(body["expectedVersion"], "etag-0");
+    let encoded = body["bytes"].as_str().expect("the bytes travel as base64");
+    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded).expect("the bytes decode");
+    assert_eq!(decoded, bytes);
+
+    // A file's first commit has no copy to replace, and a replay of the same publish keeps its key.
+    let first = CommitRequest::new("file-1", 1, None, bytes);
+    assert!(first.callback().get("expectedVersion").is_none(), "the first commit names no predecessor");
+    assert_eq!(first.idempotency_key(), first.clone().idempotency_key(), "a retried publish is one version");
+}
+
+#[test]
+fn a_stale_etag_is_the_cabinets_409_and_leaves_the_link_alone() {
+    let mut link = CabinetLink::new(FakeCabinet::default(), "file-1");
+    let first = link.commit(b"one".to_vec()).expect("the cabinet takes the first commit");
+    assert_eq!(first.version, 1);
+    assert_eq!(first.etag, sha256(b"one"));
+
+    // Somebody else published a newer copy: the cabinet holds an etag this commit does not name.
+    let mut stale = CabinetLink::from_copy(FakeCabinet::holding("someone-elses-etag"), "file-1", 7, first.etag.clone());
+    let refused = stale.commit(b"two".to_vec()).expect_err("the cabinet refuses the commit");
+    let message = refused.to_string();
+    assert!(matches!(refused, AdapterError::Conflict(_)), "a stale etag is the cabinet's 409: {message}");
+    assert!(message.contains("409") && message.contains("someone-elses-etag"), "the refusal names both etags: {message}");
+    assert_eq!(stale.version(), 7, "a refused commit does not renumber the room");
+    assert_eq!(stale.expected(), Some(first.etag.as_str()), "the link keeps the etag it had");
+    assert!(stale.last().is_none(), "nothing was accepted");
+}
+
+#[test]
+fn accepted_commits_advance_the_version_and_the_expected_etag() {
+    let mut link = CabinetLink::new(FakeCabinet::default(), "file-1");
+    assert_eq!((link.version(), link.expected()), (0, None));
+
+    let first = link.commit(b"one".to_vec()).expect("the first commit");
+    assert_eq!(first.version, 1);
+    assert_eq!(link.expected(), Some(first.etag.as_str()));
+
+    let second = link.commit(b"two".to_vec()).expect("the second commit replaces the first");
+    assert_eq!(second.version, 2);
+    assert_eq!(second.etag, sha256(b"two"));
+    assert_eq!(link.version(), 2);
+    assert_eq!(link.expected(), Some(second.etag.as_str()));
+    assert_eq!(link.last(), Some(&second));
+}
+
+#[test]
+fn the_rooms_base_reaches_the_cabinet_as_its_next_version() {
+    let hub = Arc::new(MockHub::new());
+    let mut ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let mut replica = open(1);
+    let comment = note("ada-1", "hello", "ada");
+    ada.submit(comment.clone()).expect("the session accepts the comment");
+    replica.apply(comment).expect("the author applies it");
+    let base = replica.save().expect("the room's base saves");
+
+    let mut link = CabinetLink::new(FakeCabinet::default(), "file-1");
+    let committed = link.commit(base.clone()).expect("the cabinet takes the room's base");
+    assert_eq!(committed.etag, sha256(&base), "the cabinet's etag is the base it received");
+
+    // What the cabinet serves is the room's own base: it still opens, with the comment in it.
+    let reopened = PdfAdapter::open("cabinet.pdf", base).expect("the cabinet's copy reads");
+    assert_eq!(reopened.page_count(), 1);
+    assert!(reopened.view().annotation("ada-1").is_some(), "the comment survives the commit");
+}
+
+#[test]
+fn the_role_rule_covers_merge_class_and_structural_changes() {
+    let annotation = note("bo-1", "agreed", "bo");
+    let delete = PdfChange::DeleteAnnotation { name: "bo-1".to_owned() };
+    let field = PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned() };
+    let rotate = PdfChange::RotatePage { page: 0, degrees: 90 };
+    let body = TextTarget::Annotation("bo-1".to_owned());
+    let value = TextTarget::Field("name".to_owned());
+
+    // A viewer may change nothing, whichever class the change is.
+    assert!(!Access::View.may_change(&annotation));
+    assert!(!Access::View.may_change(&rotate));
+    assert!(!Access::View.may_edit(&body));
+
+    // A commenter may write every annotation kind and neither a page nor a form value.
+    assert!(Access::Comment.may_change(&annotation));
+    assert!(Access::Comment.may_change(&delete));
+    assert!(!Access::Comment.may_change(&field));
+    assert!(!Access::Comment.may_change(&rotate));
+    assert!(Access::Comment.may_edit(&body));
+    assert!(!Access::Comment.may_edit(&value));
+
+    // An editor may write both classes and both whole-string properties.
+    assert!(Access::Edit.may_change(&field));
+    assert!(Access::Edit.may_change(&rotate));
+    assert!(Access::Edit.may_edit(&value));
+}
+
+#[test]
+fn a_refused_structural_change_never_reaches_the_relay() {
+    let hub = Arc::new(MockHub::new());
+    let mut commenter = live_session(&hub, Access::Comment, "bo", Join::New);
+    commenter.submit(note("bo-1", "agreed", "bo")).expect("a commenter may comment");
+    assert!(matches!(commenter.submit(PdfChange::RotatePage { page: 0, degrees: 90 }), Err(AdapterError::Forbidden)));
+    assert_eq!(commenter.sequence(), Sequence(1), "the refused page change was never sequenced");
 }

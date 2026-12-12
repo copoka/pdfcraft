@@ -108,6 +108,10 @@ pub const SIDEWAYS: &[(&str, &str)] = &[
     ("prepress", "preflight"),
     ("export", "ocr"),
     ("sign", "security"),
+    // The interface draws the adapter's participants row and drives its room (`PdfSession`,
+    // `RoomPump`, the cabinet link). The adapter carries the PDF projection and no UI toolkit, so
+    // this is app policy inside one layer, not a toolkit leak.
+    ("ui-egui", "collab-adapter"),
     ("ui-egui", "ui-common"),
     ("ui-egui", "platform"),
     ("automation", "platform"),
