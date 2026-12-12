@@ -97,6 +97,23 @@ impl Peer {
     }
 }
 
+/// A participant of the live room (`pdfcraft_collab_adapter::RoomPeer`) as the pane draws it.
+/// A peer that has published no page yet shows the first page: the row's number is cosmetic, the
+/// page it names is the last one the session carried.
+fn peer_of(peer: &pdfcraft_collab_adapter::RoomPeer) -> Peer {
+    Peer {
+        id: peer.id.clone(),
+        name: peer.name.clone(),
+        role: match peer.access {
+            pdfcraft_collab_adapter::Access::View => Role::Viewer,
+            pdfcraft_collab_adapter::Access::Comment => Role::Commenter,
+            pdfcraft_collab_adapter::Access::Edit => Role::Editor,
+        },
+        page: peer.page.unwrap_or(0),
+        selection: peer.selection.as_ref().map(|selection| Selection { page: selection.page, rects: selection.rects.clone() }),
+    }
+}
+
 /// The local participant: who is reading this document and what they may do.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Local {
@@ -168,6 +185,28 @@ impl PresenceView {
     /// Report the connection's state.
     pub fn set_sync(&mut self, sync: SyncState) {
         self.sync = sync;
+    }
+
+    /// Fill the pane from a joined session's room (`PdfSession::room`): the peers, each one's
+    /// latest page and selection, and the connection as `Live`. The local identity and page come
+    /// from the join; the local role stays what the app granted, never what a snapshot implies.
+    ///
+    /// This is the live feed: a room that fails to read takes [`PresenceView::sync_failed`], so
+    /// the row says why instead of showing a stale `Live`.
+    pub fn sync_room(&mut self, room: &pdfcraft_collab_adapter::Room) {
+        let Some(me) = &mut self.me else { return };
+        me.id = room.me.id.clone();
+        me.name = room.me.name.clone();
+        if let Some(page) = room.me.page {
+            me.page = page;
+        }
+        self.set_peers(room.peers.iter().map(peer_of).collect());
+        self.set_sync(SyncState::Live);
+    }
+
+    /// The relay could not hand the room over; the row carries the reason.
+    pub fn sync_failed(&mut self, error: impl Into<String>) {
+        self.set_sync(SyncState::Error(error.into()));
     }
 
     /// The local reader's page changed. A single-user view ignores it.

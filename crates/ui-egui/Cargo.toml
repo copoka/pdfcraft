@@ -29,6 +29,10 @@ pdfcraft-content = { workspace = true }
 pdfcraft-ocr = { workspace = true }
 pdfcraft-render = { workspace = true }
 pdfcraft-model = { workspace = true }
+# The RFC-0020 contract seams: the presence pane takes its live room from a joined `PdfSession`
+# rather than a local seam. The adapter adds `craft-live` (no dependencies of its own); the
+# document and render crates are already here, so the tree gains no new backend.
+pdfcraft-collab-adapter = { workspace = true }
 pdfcraft-platform = { workspace = true }
 egui = { workspace = true, features = ["bytemuck", "default_fonts", "monochrome_emoji_fonts"] }
 egui_extras = { workspace = true }

@@ -4,6 +4,7 @@
 use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use pdfcraft_collab_adapter::{Access, PageSelection, Room, RoomPeer};
 use pdfcraft_ui_egui::PdfCraftApp;
 use pdfcraft_ui_egui::presence::{Peer, PresenceView, Role as MemberRole, SyncState};
 
@@ -54,4 +55,38 @@ fn a_viewer_is_marked_and_a_sync_error_says_why() {
     h.get_by_label("View only");
     h.get_by_role_and_label(Role::Status, "Sync error: the relay refused the token");
     assert!(!h.state().views[0].presence.can_edit(), "the row's mark and the gate agree");
+}
+
+#[test]
+fn a_joined_session_fills_the_room_from_the_live_feed() {
+    let h = harness(|app| {
+        let mut view = PresenceView::join("Ada", MemberRole::Editor);
+        view.sync_room(&Room {
+            me: RoomPeer { id: "peer-1".to_owned(), name: "Ada".to_owned(), access: Access::Edit, page: Some(0), selection: None },
+            peers: vec![RoomPeer {
+                id: "peer-2".to_owned(),
+                name: "Bo".to_owned(),
+                access: Access::Comment,
+                page: Some(1),
+                selection: Some(PageSelection { page: 1, rects: vec![[1.0, 2.0, 3.0, 4.0]] }),
+            }],
+        });
+        assert_eq!(view.me().map(|me| me.id.as_str()), Some("peer-1"), "the local identity comes from the join");
+        assert_eq!(view.sync(), &SyncState::Live);
+        app.views[0].presence = view;
+    });
+    let list = h.get_by_role_and_label(Role::List, "Participants");
+    assert_eq!(list.query_all_by_role(Role::ListItem).count(), 2, "the local reader and one peer");
+    h.get_by_role_and_label(Role::ListItem, "Bo");
+    h.get_by_role_and_label(Role::Status, "Live");
+    h.get_by_label("Page 2");
+    assert_eq!(h.state().views[0].presence.peers()[0].selection.as_ref().map(|selection| selection.page), Some(1));
+}
+
+#[test]
+fn a_failed_room_read_stops_claiming_live() {
+    let mut view = PresenceView::join("Ada", MemberRole::Editor);
+    view.set_sync(SyncState::Live);
+    view.sync_failed("the relay is gone");
+    assert_eq!(view.sync(), &SyncState::Error("the relay is gone".to_owned()));
 }

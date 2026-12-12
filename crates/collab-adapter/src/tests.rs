@@ -22,6 +22,7 @@ use pdfcraft_testkit::Pdf;
 use crate::apply::{Access, AdapterError, PdfAdapter};
 use crate::change::{Mark, PdfChange, StyleOverride};
 use crate::hub::{DocSchema, HubAdapter, PAGE_TREE_SCOPE, PdfSession};
+use crate::presence::{PAGE_KIND, PageSelection};
 use crate::schema::PdfSchema;
 
 /// A small PDF with `pages` pages, each showing `Page N`.
@@ -766,6 +767,70 @@ fn presence_reaches_peers_without_touching_the_document() {
     let seen: Vec<(&str, &str)> = peers.iter().map(|entry| (entry.peer.display.as_str(), entry.kind.as_str())).collect();
     assert!(seen.contains(&("ada", "page")), "the editor's page is visible: {seen:?}");
     assert!(seen.contains(&("cy", "cursor")), "the viewer's cursor is visible: {seen:?}");
+}
+
+#[test]
+fn the_room_feed_carries_each_peers_page_and_selection() {
+    let hub = Arc::new(MockHub::new());
+    let ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let cy = live_session(&hub, Access::View, "cy", Join::New);
+
+    ada.publish_page(2).expect("the editor's page publishes");
+    let selection = PageSelection { page: 1, rects: vec![[10.0, 20.0, 30.0, 40.0], [10.0, 42.0, 28.0, 56.0]] };
+    cy.publish_selection(Some(&selection)).expect("a viewer publishes its selection");
+
+    // Each side reads the other through the same contract snapshot; the local reader is skipped.
+    let seen_by_ada = ada.room().expect("the room reads");
+    assert_eq!(seen_by_ada.me.name, "ada");
+    assert_eq!(seen_by_ada.me.access, Access::Edit);
+    assert_eq!(seen_by_ada.peers.len(), 1);
+    let cy_seen = &seen_by_ada.peers[0];
+    assert_eq!((cy_seen.name.as_str(), cy_seen.access), ("cy", Access::View), "the relay's role reaches the row");
+    assert_eq!(cy_seen.page, None, "cy published no page");
+    assert_eq!(cy_seen.selection.as_ref(), Some(&selection));
+
+    let seen_by_cy = cy.room().expect("a view-only session reads the room");
+    assert_eq!(seen_by_cy.me.access, Access::View);
+    assert_eq!(seen_by_cy.peers.len(), 1);
+    assert_eq!(seen_by_cy.peers[0].name, "ada");
+    assert_eq!(seen_by_cy.peers[0].page, Some(2));
+    assert_eq!(seen_by_cy.peers[0].selection, None);
+
+    // Latest wins: a second publish replaces the first, and `None` clears the selection.
+    ada.publish_page(0).expect("a page publish is latest-wins");
+    cy.publish_selection(None).expect("a selection clears");
+    let seen_by_cy = cy.room().expect("the room reads again");
+    assert_eq!(seen_by_cy.peers[0].page, Some(0));
+    assert_eq!(seen_by_cy.peers[0].selection, None);
+}
+
+#[test]
+fn an_unreadable_presence_payload_keeps_the_peer_and_drops_the_value() {
+    let hub = Arc::new(MockHub::new());
+    let ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let bo = live_session(&hub, Access::Comment, "bo", Join::New);
+    bo.publish(PAGE_KIND, b"not-a-page".to_vec()).expect("the payload publishes");
+    bo.publish(craft_live::SELECTION, b"{\"page\":".to_vec()).expect("a truncated payload publishes");
+
+    let room = ada.room().expect("the room reads");
+    assert_eq!(room.peers.len(), 1, "version skew does not empty the row");
+    assert_eq!(room.peers[0].name, "bo");
+    assert_eq!(room.peers[0].access, Access::Comment);
+    assert_eq!((room.peers[0].page, room.peers[0].selection.clone()), (None, None));
+
+    // A peer that leaves takes its presence with it.
+    let mut bo = bo;
+    bo.leave().expect("the session leaves");
+    assert!(ada.room().expect("the room reads after the leave").peers.is_empty());
+}
+
+#[test]
+fn a_page_selection_round_trips_through_its_payload() {
+    let selection = PageSelection { page: 7, rects: vec![[1.0, 2.0, 3.0, 4.0]] };
+    assert_eq!(PageSelection::from_payload(&selection.to_payload()), Some(selection));
+    for payload in [&b"null"[..], b"{}", b"{\"page\":1}", b"{\"page\":1,\"rects\":[[1,2,3]]}"] {
+        assert_eq!(PageSelection::from_payload(payload), None, "{:?} is not a selection", String::from_utf8_lossy(payload));
+    }
 }
 
 #[test]

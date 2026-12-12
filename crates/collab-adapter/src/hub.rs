@@ -20,13 +20,14 @@
 use std::sync::Arc;
 
 use craft_live::{
-    Body, DocumentId, Entry, Join, JoinRequest, Joined, Peer, PeerPresence, Presence, PresenceError, Role, Scope, Sequence, Session as LiveSession,
-    SessionError, SessionId, TextError, TextId, Texts,
+    Body, DocumentId, Entry, Join, JoinRequest, Joined, Peer, PeerPresence, Presence, PresenceError, Role, SELECTION, Scope, Sequence,
+    Session as LiveSession, SessionError, SessionId, TextError, TextId, Texts,
 };
 use serde_json::Value;
 
 use crate::apply::{Access, AdapterError, PdfAdapter};
 use crate::change::{ChangeClass, PdfChange};
+use crate::presence::{self, PAGE_KIND, PageSelection, Room};
 use crate::schema::PdfSchema;
 
 /// The lock-free kind a merge-class change travels under. The relay never reads the payload.
@@ -145,6 +146,28 @@ impl<H: LiveSession + Presence + Texts> PdfSession<H> {
         let Some(id) = PdfSchema.text_id(change) else { return Ok(None) };
         self.hub.create(&self.document, &id).map_err(text_error)?;
         Ok(Some(id))
+    }
+
+    /// The interface's room: the join's participant and every peer's latest ephemeral state.
+    ///
+    /// This is the live feed `PresenceView` draws; nothing on it touches the document, and a
+    /// view-only session reads it like any other.
+    pub fn room(&self) -> Result<Room, AdapterError> {
+        let snapshot = self.hub.snapshot(&self.document).map_err(presence_error)?;
+        Ok(presence::room(&self.joined.peer, self.access, &snapshot))
+    }
+
+    /// Publish the page this reader is on. Latest-wins, never journaled.
+    pub fn publish_page(&self, page: usize) -> Result<(), AdapterError> {
+        self.publish(PAGE_KIND, page.to_string().into_bytes())
+    }
+
+    /// Publish this reader's selection, or `None` to clear it.
+    pub fn publish_selection(&self, selection: Option<&PageSelection>) -> Result<(), AdapterError> {
+        match selection {
+            Some(selection) => self.publish(SELECTION, selection.to_payload()),
+            None => self.publish(SELECTION, b"null".to_vec()),
+        }
     }
 }
 
