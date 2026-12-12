@@ -6833,3 +6833,32 @@ the same tree.
 Next: the app's transport calls `session.room()` on its own cadence and `publish_page` on a page
 turn; when `#8139` lands, move the pin to its merge commit and take the two whole-string
 properties to `Texts::apply`.
+
+## The app's room driver (2026-12-12T07:05Z)
+
+Increment 1.10 wires the transport into the app. `crates/collab-adapter/src/transport.rs` adds
+`RoomFeed` (the four calls a transport owes the driver) and `RoomPump`: it owns a joined
+`PdfSession`, announces the reader's page only when it changes, and reads the room on
+`ROOM_INTERVAL` (250 ms). The pump is time-free — `tick(elapsed, page)` — so the desktop and the
+browser run it unchanged and its test does not sleep. A failed page publish returns in
+`Step::room` so the pane reports why instead of staying `Live`.
+
+`crates/ui-egui` gains `DocView::attach_room(pump)` (the pane joins the session's identity and
+role, `Connecting` until the first read) and `PdfCraftApp::room_tick` in `logic`, before any
+panel draws: it publishes the current page and feeds `PresenceView::sync_room`/`sync_failed`.
+`room: None` is a single-user document, so its frames, draw path and empty participants row are
+exactly as before. `.github` is untouched; `craft-live` stays the `bd573ed6` pin and becomes a
+dev-dependency of `pdfcraft-ui-egui` only for the test, adding no source the lock did not carry.
+
+Gate on `agents`: `fmt --all -- --check` clean, `metadata --locked` OK, `test -p
+pdfcraft-collab-adapter` 35 of 35 (the new pump case: first read, no re-publish inside the
+interval, one publish per page turn), `clippy` green for the adapter and `pdfcraft-ui-egui`
+(all targets, `-D warnings`), `test -p pdfcraft-ui-egui --test it` 1720 of 1720 (9 ignored),
+and `it presence` 6 of 6 — including the two-client case: Bo publishes a page and selection,
+Ada's app drives a pump over its own session, the row fills from the room, and turning Ada's
+page reaches Bo's room. The `--lib` run is 493 of 494; its one red is the known host-environment
+`open_worker` case (LibreOffice installed, reproduces on clean `origin/main`), not this change.
+`origin/main` is 0 behind; code head `ce980b8bc`.
+
+Next: when `#8139` lands, move the pin to its merge commit and take `annotation.set_contents`/
+`field.set_value` to `Texts::apply`; then the cabinet's commit and role changes (`adapters.md`).

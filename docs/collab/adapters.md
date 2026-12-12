@@ -425,3 +425,26 @@ line), `test -p pdfcraft-collab-adapter` 34 of 34, `clippy -p pdfcraft-collab-ad
 --all-targets --no-deps -D warnings` green, `clippy -p pdfcraft-ui-egui --all-targets --no-deps
 -D warnings` green, and `cargo test -p pdfcraft-ui-egui --test it presence` 5 of 5. `#8139` is
 still `OPEN`, so the `bd573ed6` pin and the compare-and-set `Texts` path stay as recorded.
+
+## Increment 1.10: the app's room driver (2026-12-12)
+
+`crates/collab-adapter/src/transport.rs` is the seam between a joined session and the interface.
+`RoomFeed` is what the driver needs from a transport (`local`, `read_room`, `publish_page`,
+`publish_selection`); `PdfSession` implements it over `craft_live`, so the app names no wire type.
+`RoomPump` owns one feed, the last page it announced and the time since the last read, and its
+`tick(elapsed, page)` publishes the page only when the reader turns to a new one and reads the room
+on `ROOM_INTERVAL` (250 ms). It is time-free — the caller passes the elapsed time — so the desktop
+and the browser run the same driver and the tests never sleep. A failed page publish comes back in
+`Step::room` as an error, so the pane says why instead of staying `Live`.
+
+`DocView` gains a `room` driver and `attach_room(pump)`: the view joins its presence pane to the
+session's identity and role, and `PdfCraftApp::room_tick` (in `logic`, before any panel draws)
+publishes the current page and feeds `PresenceView::sync_room`/`sync_failed` on the cadence. A
+single-user document has `room: None`, so its frames, draw path and pane are unchanged.
+
+Gate on `agents`: `fmt --check` clean, `metadata --locked` OK, `test` `pdfcraft-collab-adapter` 35
+of 35 (one new pump case: first read, no re-publish inside the interval, one publish per page
+turn), `clippy` green for the adapter and `pdfcraft-ui-egui` (all targets, `-D warnings`), and
+`cargo test -p pdfcraft-ui-egui` green including the two-client presence case: Bo publishes a page
+and selection, Ada's app drives a pump over its own `PdfSession`, the row fills from the room, and
+turning Ada's page reaches Bo's room. `.github` is untouched and the `craft-live` pin is unchanged.
