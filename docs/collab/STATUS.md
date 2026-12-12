@@ -6744,8 +6744,8 @@ red), 1717 `tests/it` tests green (9 ignored), including `tests/it/presence.rs`.
 is 9 of 11 with the same two host-environment reds as the 2026-12-11 run (upstream
 `crates/render` clippy, LibreOffice conversion), not this change.
 
-`origin/main` moved to `4ba163843` (two README docs commits) and is merged into the truth branch
-next; the fork PR `copoka/pdfcraft#2` carries the same tree. Next: the contracts PR's session and
-presence surface replaces `PresenceView::set_peers`/`set_sync` with the live feed; increment 2
-(`DocSchema`/`HubAdapter`) still waits for it. Fork Actions stay disabled (item
+`origin/main` moved to `4ba163843` (two README docs commits) and is merged as `c78390cb4`
+(0 behind, 16 ahead); the fork PR `copoka/pdfcraft#2` carries the same tree. Next: the contracts
+PR's session and presence surface replaces `PresenceView::set_peers`/`set_sync` with the live
+feed; increment 2 (`DocSchema`/`HubAdapter`) still waits for it. Fork Actions stay disabled (item
 `pdfcraft-fork-actions-disabled`).
