@@ -27,6 +27,7 @@ use crate::commit::{Cabinet, CabinetError, CabinetLink, CommitRequest, Committed
 use crate::control::Control;
 use crate::hub::{DocSchema, HubAdapter, PAGE_TREE_SCOPE, PdfSession};
 use crate::presence::{PAGE_KIND, PageSelection};
+use crate::room::{CommitPolicy, Inbound, Outbound, RoomLink, RoomLoop, Seed};
 use crate::schema::PdfSchema;
 use crate::store::{CURRENT, CabinetCopy, JOURNAL, Store, scratch_dir};
 use crate::text::TextTarget;
@@ -2195,4 +2196,183 @@ fn a_resolution_names_the_cabinets_copy_and_the_next_commit_replaces_it() {
         Some("cabinet-etag"),
         "the commit names the resolved etag"
     );
+}
+
+// ── increment 1.21: the daemon's room loop over the control plane ───────────
+
+fn room_seed() -> Seed {
+    Seed { bytes: fixture(1), etag: None, cabinet_version: None }
+}
+
+/// A transport a test scripts: the messages the loop should read, and the answers it made.
+struct Script {
+    inbound: std::collections::VecDeque<Inbound>,
+    sent: Vec<Outbound>,
+}
+
+impl Script {
+    fn new(inbound: Vec<Inbound>) -> Self {
+        Self { inbound: inbound.into(), sent: Vec::new() }
+    }
+}
+
+impl RoomLink for Script {
+    fn next(&mut self) -> Result<Option<Inbound>, AdapterError> {
+        Ok(self.inbound.pop_front())
+    }
+
+    fn send(&mut self, outbound: Outbound) -> Result<(), AdapterError> {
+        self.sent.push(outbound);
+        Ok(())
+    }
+}
+
+#[test]
+fn the_room_loop_journals_a_change_before_it_answers_and_serves_a_late_joiner() {
+    let dir = scratch_dir("loop-join");
+    let cabinet = FakeCabinet::default();
+    let mut room = RoomLoop::open(cabinet.clone(), "file-1", &dir, Some(room_seed())).expect("the room opens with its seed");
+    assert_eq!((room.version(), room.epoch()), (0, 0), "a seeded room starts at its base");
+    let accepted = room.submit("ada", Access::Edit, note("hello", "first", "ada"), 1_000).expect("the change is accepted");
+    assert_eq!(accepted.version, 1);
+    assert!(accepted.published.is_none(), "a change alone is under the commit thresholds");
+    assert_eq!(room.room().view().annotations.len(), 1, "the room's replica took the change");
+
+    // The journal is synced before the acknowledgement: a fresh room replays the same change.
+    drop(room);
+    let restarted = RoomLoop::open(cabinet.clone(), "file-1", &dir, None).expect("the room reopens from its journal");
+    assert_eq!((restarted.version(), restarted.room().view().annotations.len()), (1, 1), "the journal replays");
+
+    let joined = restarted.join().expect("the join reads");
+    assert_eq!((joined.version, joined.tail.len()), (1, 1), "the joiner gets the base and the change after it");
+    let mut late = PdfAdapter::open("late", joined.base).expect("the base opens");
+    for record in &joined.tail {
+        late.apply(record.change.clone()).expect("the tail applies");
+    }
+    assert_eq!(late.view().annotations.len(), 1, "base plus tail is the room");
+
+    assert!(
+        matches!(RoomLoop::open(cabinet, "file-1", scratch_dir("loop-empty"), None), Err(AdapterError::Invalid(_))),
+        "a room with no base and no seed is refused rather than invented"
+    );
+}
+
+#[test]
+fn a_forced_commit_writes_the_base_and_publishes_it() {
+    let dir = scratch_dir("loop-commit");
+    let cabinet = FakeCabinet::default();
+    let mut room = RoomLoop::open(cabinet.clone(), "file-1", &dir, Some(room_seed())).expect("the room opens");
+    room.set_policy(CommitPolicy { ops: 1, ..CommitPolicy::default() });
+    let accepted = room.submit("ada", Access::Edit, note("hello", "first", "ada"), 1_000).expect("the change is accepted");
+    assert!(matches!(accepted.published, Some(SaveAnswer::Committed(_))), "the size threshold commits and publishes");
+    assert!(!room.pending() && room.conflict().is_none(), "the answer was accepted, nothing waits");
+    assert_eq!(cabinet.accepted().len(), 1);
+    assert_eq!(cabinet.accepted()[0].version, 1);
+
+    drop(room);
+    let mut reopened = RoomLoop::open(cabinet.clone(), "file-1", &dir, None).expect("the room reopens from its base");
+    assert_eq!((reopened.version(), reopened.room().view().annotations.len()), (1, 1), "the base carries the change");
+    assert!(matches!(reopened.resume(), SaveAnswer::Idle), "a clean room publishes nothing");
+    assert_eq!(cabinet.attempted().len(), 1, "nothing was re-sent");
+}
+
+#[test]
+fn the_room_loop_refuses_a_role_before_the_document_changes() {
+    let dir = scratch_dir("loop-roles");
+    let cabinet = FakeCabinet::default();
+    let mut room = RoomLoop::open(cabinet, "file-1", &dir, Some(room_seed())).expect("the room opens");
+    assert!(matches!(room.submit("eve", Access::View, note("hello", "first", "eve"), 1), Err(AdapterError::Forbidden)));
+    assert!(
+        matches!(
+            room.submit("eve", Access::Comment, PdfChange::SetFieldValue { name: "amount".to_owned(), value: "7".to_owned() }, 1),
+            Err(AdapterError::Forbidden)
+        ),
+        "a commenter may not write a form value"
+    );
+    assert_eq!((room.version(), room.room().view().annotations.len()), (0, 0), "nothing was written");
+    let accepted = room.submit("cara", Access::Comment, note("hello", "first", "cara"), 2).expect("a commenter may annotate");
+    assert_eq!(accepted.version, 1);
+}
+
+#[test]
+fn a_publication_lost_after_the_base_is_written_is_republished_on_the_reconnect() {
+    let dir = scratch_dir("loop-restart");
+    let cabinet = FakeCabinet::down_for(1);
+    let mut room = RoomLoop::open(cabinet.clone(), "file-1", &dir, Some(room_seed())).expect("the room opens");
+    room.set_policy(CommitPolicy { ops: 1, ..CommitPolicy::default() });
+    let accepted = room.submit("ada", Access::Edit, note("hello", "first", "ada"), 1_000).expect("the change is accepted");
+    assert!(matches!(accepted.published, Some(SaveAnswer::Refused(_))), "an unreachable cabinet is a retryable refusal");
+    assert!(room.pending(), "the base stays queued");
+    assert_eq!(cabinet.accepted().len(), 0, "nothing reached the cabinet");
+    drop(room);
+
+    // The restart reads `CURRENT` ahead of `CABINET` and republishes the same version and key.
+    let mut restarted = RoomLoop::open(cabinet.clone(), "file-1", &dir, None).expect("the room reopens");
+    assert!(matches!(restarted.resume(), SaveAnswer::Committed(_)), "the reconnect publishes the interrupted base");
+    let attempts = cabinet.attempted();
+    assert_eq!(attempts.len(), 2, "the lost answer was tried twice");
+    assert_eq!(attempts[0].idempotency_key(), attempts[1].idempotency_key(), "the retry is one version, not two");
+    assert_eq!(attempts[1].version, 1);
+}
+
+#[test]
+fn an_idle_room_commits_on_its_tick_and_not_before() {
+    let dir = scratch_dir("loop-idle");
+    let cabinet = FakeCabinet::default();
+    let mut room = RoomLoop::open(cabinet.clone(), "file-1", &dir, Some(room_seed())).expect("the room opens");
+    room.set_policy(CommitPolicy { idle_ms: 1_000, ..CommitPolicy::default() });
+    let accepted = room.submit("ada", Access::Edit, note("hello", "first", "ada"), 5_000).expect("the change is accepted");
+    assert!(accepted.published.is_none(), "the journal has not been idle yet");
+    assert!(room.tick(5_999).is_none(), "inside the idle window nothing is committed");
+    assert!(matches!(room.tick(6_000), Some(SaveAnswer::Committed(_))), "the idle threshold commits and publishes");
+    assert!(room.tick(60_000).is_none(), "a clean room has nothing to commit");
+    assert_eq!(cabinet.accepted().len(), 1);
+}
+
+#[test]
+fn a_conflicted_room_keeps_accepting_changes_until_the_copy_is_resolved() {
+    let dir = scratch_dir("loop-conflict");
+    let cabinet = FakeCabinet::holding("cabinet-etag");
+    let mut room = RoomLoop::open(cabinet.clone(), "file-1", &dir, Some(room_seed())).expect("the room opens");
+    room.set_policy(CommitPolicy { ops: 1, ..CommitPolicy::default() });
+    let first = room.submit("ada", Access::Edit, note("hello", "first", "ada"), 1_000).expect("the change is accepted");
+    assert!(matches!(first.published, Some(SaveAnswer::Refused(AdapterError::Conflict(_)))), "the cabinet holds another copy: a 409");
+    assert!(room.conflict().is_some());
+
+    // The room stays live: the edit is accepted and journaled while the cabinet is in conflict.
+    let second = room.submit("bo", Access::Edit, note("later", "second", "bo"), 2_000).expect("an edit keeps arriving");
+    assert_eq!(second.version, 2);
+    assert_eq!(room.room().view().annotations.len(), 2);
+
+    room.resolve("cabinet-etag", 4).expect("the operator names the cabinet's copy");
+    assert!(room.conflict().is_none(), "the conflict clears");
+
+    let third = room.submit("ada", Access::Edit, note("after", "third", "ada"), 3_000).expect("the change is accepted");
+    assert!(matches!(third.published, Some(SaveAnswer::Committed(_))), "the resolved copy is replaced");
+    let accepted = cabinet.accepted();
+    assert_eq!(accepted.len(), 1, "the conflicted attempts were refusals, not accepted commits");
+    assert_eq!(accepted[0].version, 3);
+    assert_eq!(accepted[0].expected.as_deref(), Some("cabinet-etag"), "the resolution's etag is what the commit replaces");
+}
+
+#[test]
+fn the_room_loop_serves_a_scripted_link_in_order() {
+    let dir = scratch_dir("loop-link");
+    let cabinet = FakeCabinet::default();
+    let mut room = RoomLoop::open(cabinet, "file-1", &dir, Some(room_seed())).expect("the room opens");
+    room.set_policy(CommitPolicy { ops: 1, ..CommitPolicy::default() });
+    let mut link = Script::new(vec![
+        Inbound::Join,
+        Inbound::Submit { actor: "ada".to_owned(), access: Access::Edit, change: Box::new(note("hello", "first", "ada")), ms: 1_000 },
+        Inbound::Submit { actor: "eve".to_owned(), access: Access::View, change: Box::new(note("denied", "second", "eve")), ms: 1_001 },
+        Inbound::Publish,
+    ]);
+    assert_eq!(room.serve(&mut link).expect("the link drains"), 4);
+    assert!(matches!(link.sent.first(), Some(Outbound::Joined(_))), "the join answers first");
+    assert!(
+        matches!(link.sent.get(1), Some(Outbound::Accepted { version: 1, published: Some(SaveAnswer::Committed(_)) })),
+        "the edit is accepted and committed"
+    );
+    assert!(matches!(link.sent.get(2), Some(Outbound::Refused(AdapterError::Forbidden))), "the viewer is told, and the loop keeps going");
+    assert!(matches!(link.sent.get(3), Some(Outbound::Published(SaveAnswer::Idle))), "a clean room publishes nothing");
 }

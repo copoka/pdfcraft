@@ -41,6 +41,10 @@
 //! - [`control`] — the daemon's commit lock and publication queue: a base is written and queued
 //!   under the lock, published after it, retried with the same key and rebuilt from `CURRENT` vs
 //!   `CABINET` on a restart (increment 1.20).
+//! - [`room`] — the daemon's room loop over that control plane: a transport's messages in, the
+//!   replica applied and journaled before the acknowledgement, the forced-commit policy and the
+//!   publication out (increment 1.21). The seam is [`RoomLink`](room::RoomLink), so a socket, a
+//!   host bridge and a test drive the same loop.
 //!
 //! Two properties are the whole `Texts` surface here (adapters.md §3): a comment body
 //! (`annotation.set_contents`) and a form-field value (`field.set_value`). Both are edited through
@@ -58,6 +62,7 @@ pub mod control;
 pub mod hub;
 pub mod presence;
 pub mod replica;
+pub mod room;
 pub mod schema;
 pub mod store;
 pub mod text;
@@ -71,6 +76,9 @@ pub use control::{Control, Pending};
 pub use hub::{DocSchema, HubAdapter, MERGE_KIND, PAGE_TREE_SCOPE, PdfSession, TextEdit};
 pub use presence::{PAGE_KIND, PageSelection, Room, RoomPeer};
 pub use replica::{PdfReplica, Replica, Submitted};
+pub use room::{
+    Accepted, CommitPolicy, DEFAULT_COMMIT_BYTES, DEFAULT_COMMIT_IDLE_MS, DEFAULT_COMMIT_OPS, Inbound, JoinAnswer, Outbound, RoomLink, RoomLoop, Seed,
+};
 pub use schema::{Bound, Kind, PdfSchema, Property, Unit};
 pub use store::{CABINET, CURRENT, CabinetCopy, JOURNAL, JournalRecord, Replay, Replayed, Store};
 pub use text::{TEXT_KIND, TextBody, TextTarget};
