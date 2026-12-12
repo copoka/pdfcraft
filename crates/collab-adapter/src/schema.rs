@@ -42,6 +42,15 @@ pub const MAX_DOCUMENT_NAME_BYTES: usize = 256;
 /// from the wire are refused over it alike.
 pub const MAX_FONT_SIZE_PT: f64 = 1000.0;
 
+/// The largest page side a blank page or a page box change may carry, in points: ISO 32000-2
+/// Annex C's page-size limit. A local change and a body read from the wire are refused over it
+/// alike.
+pub const MAX_PAGE_PT: f64 = 14_400.0;
+
+/// The smallest page side a box may leave, in points: what the engine accepts and every replica
+/// shows.
+pub const MIN_PAGE_PT: f64 = 1.0;
+
 /// A link's URI.
 pub const MAX_LINK_URI_BYTES: usize = 2048;
 
@@ -243,6 +252,37 @@ impl PdfSchema {
             Err(AdapterError::Invalid(format!("the font size {size} is outside 0..={MAX_FONT_SIZE_PT} pt")))
         }
     }
+
+    /// Refuse a page size outside Annex C's limit (finite and in `(0, MAX_PAGE_PT]`): a blank page
+    /// is built from these numbers, so every replica must refuse the same ones.
+    pub fn check_page_size(width: f64, height: f64) -> Result<(), AdapterError> {
+        for (side, value) in [("width", width), ("height", height)] {
+            if !(value.is_finite() && value > 0.0 && value <= MAX_PAGE_PT) {
+                return Err(AdapterError::Invalid(format!("the page {side} {value} is outside 0..={MAX_PAGE_PT} pt")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a page box rectangle that is not four finite numbers enclosing at least a point.
+    pub fn check_box_rect(rect: [f64; 4]) -> Result<(), AdapterError> {
+        if !rect.iter().all(|number| number.is_finite()) {
+            return Err(AdapterError::Invalid("the page box is not four finite numbers".into()));
+        }
+        if (rect[0] - rect[2]).abs() < MIN_PAGE_PT || (rect[1] - rect[3]).abs() < MIN_PAGE_PT {
+            return Err(AdapterError::Invalid(format!("the page box is smaller than {MIN_PAGE_PT} pt")));
+        }
+        Ok(())
+    }
+
+    /// Refuse box margins that are not four finite, non-negative numbers.
+    pub fn check_margins(margins: [f64; 4]) -> Result<(), AdapterError> {
+        if margins.iter().all(|margin| margin.is_finite() && *margin >= 0.0) {
+            Ok(())
+        } else {
+            Err(AdapterError::Invalid("the margins must be four finite numbers, zero or more".into()))
+        }
+    }
 }
 
 /// What a refusal calls the property.
@@ -305,5 +345,21 @@ mod tests {
         ));
         PdfSchema::check_count(Kind::Annotation, Property::Quads, MAX_QUADS).expect("the limit passes");
         assert!(PdfSchema::check_count(Kind::Annotation, Property::Quads, MAX_QUADS + 1).is_err());
+    }
+
+    #[test]
+    fn a_page_outside_annex_c_or_a_box_smaller_than_a_point_is_refused() {
+        PdfSchema::check_page_size(MAX_PAGE_PT, MAX_PAGE_PT).expect("the limit passes");
+        assert!(PdfSchema::check_page_size(MAX_PAGE_PT + 1.0, 300.0).is_err());
+        assert!(PdfSchema::check_page_size(0.0, 300.0).is_err());
+        assert!(PdfSchema::check_page_size(f64::NAN, 300.0).is_err());
+
+        PdfSchema::check_box_rect([0.0, 0.0, 200.0, 300.0]).expect("a page-sized box passes");
+        assert!(PdfSchema::check_box_rect([10.0, 10.0, 10.5, 300.0]).is_err(), "a box narrower than a point is refused");
+        assert!(PdfSchema::check_box_rect([0.0, 0.0, f64::INFINITY, 300.0]).is_err());
+
+        PdfSchema::check_margins([0.0, 10.0, 20.0, 30.0]).expect("zero and positive margins pass");
+        assert!(PdfSchema::check_margins([-1.0, 0.0, 0.0, 0.0]).is_err());
+        assert!(PdfSchema::check_margins([0.0, f64::NAN, 0.0, 0.0]).is_err());
     }
 }

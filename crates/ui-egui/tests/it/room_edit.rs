@@ -155,3 +155,26 @@ fn the_rooms_redo_puts_the_windows_undo_back_and_not_a_peers() {
     assert_eq!(authors, vec!["Bo", "Ada"], "Redo put Ada's note back and left Bo's");
     assert!(!h.state().views[0].replica().as_ref().is_some_and(|replica| replica.can_redo()));
 }
+
+#[test]
+fn a_window_page_change_goes_through_the_room_and_reaches_the_other_replica() {
+    let hub = Arc::new(MockHub::new());
+    let mut bo = PdfReplica::new(
+        PdfSession::join(Arc::clone(&hub), DocumentId::new("room-page"), "Bo", Access::Edit, Join::New).expect("Bo joins"),
+        PdfAdapter::open("bo.pdf", crate::support::fixtures::pdf_pages(1)).expect("Bo's replica opens"),
+    )
+    .expect("Bo's replica joins the room");
+    let mut h = harness(Arc::clone(&hub), DocumentId::new("room-page"));
+    let ctx = h.ctx.clone();
+
+    assert!(
+        h.state_mut().apply_edit(&ctx, Edit::InsertBlankPage { at: 1, width: 300.0, height: 400.0 }),
+        "the room takes a page change the window makes"
+    );
+    let id = h.state().views[0].id;
+    assert_eq!(h.state().session.get(id).expect("the window's document").info.pages.len(), 2, "the window shows the new page");
+
+    assert_eq!(bo.catch_up().expect("Bo catches up").len(), 1, "the ordered page change reached the other replica");
+    assert_eq!(bo.view().pages.len(), 2);
+    assert_eq!((bo.view().pages[1].width, bo.view().pages[1].height), (300.0, 400.0), "the page is the same size on both");
+}

@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use pdfcraft_engine::{DocId, Edit, FieldValue, FormFieldKind, NewAnnotation, ReviewState, Session};
+use pdfcraft_engine::{BoxSpec, DocId, Edit, FieldValue, FormFieldKind, NewAnnotation, PageBox, ReviewState, Session};
 use pdfcraft_render::OpenError;
 use serde_json::Value;
 
@@ -102,6 +102,11 @@ pub struct Applied {
     /// The position a spawned template page took (the engine clamps `at` to the end), which its
     /// undo deletes.
     pub page_at: Option<usize>,
+    /// The page order a move left, as the original positions of the pages in their new order: how
+    /// the room's undo reorders them back.
+    pub page_order: Vec<usize>,
+    /// The effective box each page had before a `SetPageBox`, by page: its undo sets them back.
+    pub box_copies: Vec<(usize, [f64; 4])>,
 }
 
 /// Copies kept for undo; oldest are dropped past it.
@@ -154,6 +159,11 @@ impl PdfAdapter {
         Ok(bytes.as_ref().clone())
     }
 
+    /// Every page's effective boxes, in the engine's order: media, crop, bleed, trim, art.
+    pub fn page_boxes(&self) -> Vec<[[f64; 4]; 5]> {
+        self.session.get(self.id).map(pdfcraft_engine::Document::page_boxes).unwrap_or_default()
+    }
+
     /// The working file, as Commit writes it.
     pub fn save(&self) -> Result<Vec<u8>, AdapterError> {
         let bytes = self.session.save_bytes(self.id).map_err(|error| AdapterError::Refused(error.to_string()))?;
@@ -192,6 +202,10 @@ impl PdfAdapter {
             PdfChange::SpawnTemplate { name, at, rename } => self.spawn_template(name, at, rename),
             PdfChange::SetTemplateHidden { name, hidden } => self.set_template_hidden(name, hidden),
             PdfChange::ReplacePages { pages, name, bytes, src_pages } => self.replace_pages(pages, name, bytes, src_pages),
+            PdfChange::MovePages { pages, to } => self.move_pages(pages, to),
+            PdfChange::ReversePages { pages } => self.reverse_pages(pages),
+            PdfChange::InsertBlankPage { at, width, height } => self.insert_blank_page(at, width, height),
+            PdfChange::SetPageBox { pages, which, spec } => self.set_page_box(pages, which, spec),
         }?;
         if let (Some(name), Some(body)) = (applied.name.clone(), stored) {
             self.known.insert(name, body);
@@ -373,6 +387,57 @@ impl PdfAdapter {
         Ok(Applied { page_copy: Some(bytes), ..Applied::default() })
     }
 
+    fn move_pages(&mut self, pages: Vec<usize>, to: usize) -> Result<Applied, AdapterError> {
+        let count = self.page_count();
+        if let Some(page) = pages.iter().find(|page| **page >= count) {
+            return Err(AdapterError::Conflict(format!("page {page} is not in the document")));
+        }
+        // The engine puts the block after every page that stays, in the order the original
+        // positions had; the order it leaves is what the undo reorders back.
+        let mut moving = pages.clone();
+        moving.sort_unstable();
+        moving.dedup();
+        let page_at = to.min(count.saturating_sub(moving.len()));
+        let mut rest: Vec<usize> = (0..count).filter(|page| !moving.contains(page)).collect();
+        rest.splice(page_at..page_at, moving.iter().copied());
+        self.write(Edit::MovePages { pages, to })?;
+        Ok(Applied { page_at: Some(page_at), page_order: rest, ..Applied::default() })
+    }
+
+    fn reverse_pages(&mut self, pages: Vec<usize>) -> Result<Applied, AdapterError> {
+        let count = self.page_count();
+        if let Some(page) = pages.iter().find(|page| **page >= count) {
+            return Err(AdapterError::Conflict(format!("page {page} is not in the document")));
+        }
+        self.write(Edit::ReversePages { pages })?;
+        Ok(Applied::default())
+    }
+
+    fn insert_blank_page(&mut self, at: usize, width: f64, height: f64) -> Result<Applied, AdapterError> {
+        let count = self.page_count();
+        if at > count {
+            return Err(AdapterError::Conflict(format!("there is no position {at} in the document")));
+        }
+        self.write(Edit::InsertBlankPage { at, width, height })?;
+        Ok(Applied { page_at: Some(at), ..Applied::default() })
+    }
+
+    fn set_page_box(&mut self, pages: Vec<usize>, which: PageBox, spec: BoxSpec) -> Result<Applied, AdapterError> {
+        let count = self.page_count();
+        if let Some(page) = pages.iter().find(|page| **page >= count) {
+            return Err(AdapterError::Conflict(format!("page {page} is not in the document")));
+        }
+        // Every page keeps the box it had before the change, which is what its undo sets back.
+        let boxes = self.page_boxes();
+        let slot = box_index(which);
+        let mut box_copies = Vec::with_capacity(pages.len());
+        for &page in &pages {
+            box_copies.push((page, boxes.get(page).map(|all| all[slot]).unwrap_or([0.0; 4])));
+        }
+        self.write(Edit::SetPageBox { pages, which, spec })?;
+        Ok(Applied { box_copies, ..Applied::default() })
+    }
+
     // ── templates and page replacement ──────────────────────────────────────
 
     /// A page template exists only if the document carries it: refuse before the write, so the
@@ -488,6 +553,17 @@ fn insert_edit(name: &str, bytes: Vec<u8>, at: usize) -> Edit {
         pages: Some(vec![0]),
         at,
         field_conflicts: pdfcraft_engine::FieldConflicts::Rename,
+    }
+}
+
+/// The engine's box order in [`Document::page_boxes`]: media, crop, bleed, trim, art.
+const fn box_index(which: PageBox) -> usize {
+    match which {
+        PageBox::Media => 0,
+        PageBox::Crop => 1,
+        PageBox::Bleed => 2,
+        PageBox::Trim => 3,
+        PageBox::Art => 4,
     }
 }
 

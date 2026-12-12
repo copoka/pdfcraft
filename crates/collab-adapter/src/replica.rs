@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use craft_live::{Entry, Presence, Session as LiveSession, TextOp, Texts};
-use pdfcraft_engine::{Edit, FieldValue, FormFieldKind, NewAnnotation, Shape, Style};
+use pdfcraft_engine::{BoxSpec, Edit, FieldValue, FormFieldKind, NewAnnotation, Shape, Style};
 
 use crate::apply::{AdapterError, Applied, PdfAdapter, field_value};
 use crate::change::{Mark, PdfChange, StyleOverride};
@@ -210,6 +210,12 @@ impl<H: LiveSession + Presence + Texts> PdfReplica<H> {
             Edit::ReplacePages { pages, name, bytes, src_pages } if !pages.is_empty() => {
                 Ok(PdfChange::ReplacePages { pages: pages.clone(), name: name.clone(), bytes: bytes.as_ref().clone(), src_pages: src_pages.clone() })
             }
+            Edit::MovePages { pages, to } if !pages.is_empty() => Ok(PdfChange::MovePages { pages: pages.clone(), to: *to }),
+            Edit::ReversePages { pages } if !pages.is_empty() => Ok(PdfChange::ReversePages { pages: pages.clone() }),
+            Edit::InsertBlankPage { at, width, height } => Ok(PdfChange::InsertBlankPage { at: *at, width: *width, height: *height }),
+            Edit::SetPageBox { pages, which, spec } if !pages.is_empty() => {
+                Ok(PdfChange::SetPageBox { pages: pages.clone(), which: *which, spec: *spec })
+            }
             other => Err(AdapterError::Unsupported(format!("the `{}` edit in a room", other.label()))),
         }
     }
@@ -300,6 +306,10 @@ impl<H: LiveSession + Presence + Texts> PdfReplica<H> {
             PdfChange::ReplacePages { pages, name, bytes, src_pages } => {
                 Ok(Edit::ReplacePages { pages: pages.clone(), name: name.clone(), bytes: Arc::new(bytes.clone()), src_pages: src_pages.clone() })
             }
+            PdfChange::MovePages { pages, to } => Ok(Edit::MovePages { pages: pages.clone(), to: *to }),
+            PdfChange::ReversePages { pages } => Ok(Edit::ReversePages { pages: pages.clone() }),
+            PdfChange::InsertBlankPage { at, width, height } => Ok(Edit::InsertBlankPage { at: *at, width: *width, height: *height }),
+            PdfChange::SetPageBox { pages, which, spec } => Ok(Edit::SetPageBox { pages: pages.clone(), which: *which, spec: *spec }),
             PdfChange::RestorePage { at, page_copy: Some(copy), .. } => Ok(insert_edit(copy.clone(), *at)),
             PdfChange::RestorePage { page_copy: None, .. } => Err(AdapterError::Unsupported("a restored page outside a session replica".to_owned())),
             PdfChange::RestoreAnnotation { body: None, .. } => Err(AdapterError::Unsupported("a restored comment without its body".to_owned())),
@@ -506,6 +516,42 @@ fn step_of(change: &PdfChange, applied: &Applied) -> Option<Step> {
                         bytes,
                         src_pages: vec![0],
                     })
+                    .collect(),
+            }
+        }
+        PdfChange::MovePages { .. } => {
+            // A move of pages that were not adjacent cannot be put back by one block move: the
+            // undo is the single-page moves that turn the order the change left into the order
+            // before it, each a new ordered operation.
+            let mut current = applied.page_order.clone();
+            if current.is_empty() {
+                return None;
+            }
+            let mut undo = Vec::new();
+            for target in 0..current.len() {
+                if current[target] == target {
+                    continue;
+                }
+                let from = (target..current.len()).find(|position| current[*position] == target)?;
+                undo.push(PdfChange::MovePages { pages: vec![from], to: target });
+                let page = current.remove(from);
+                current.insert(target, page);
+            }
+            Step::Batch { redo: vec![change.clone()], undo }
+        }
+        PdfChange::ReversePages { pages } => change_step(change, PdfChange::ReversePages { pages: pages.clone() }),
+        PdfChange::InsertBlankPage { .. } => change_step(change, PdfChange::DeletePages { pages: vec![applied.page_at?] }),
+        PdfChange::SetPageBox { which, .. } => {
+            if applied.box_copies.is_empty() {
+                return None;
+            }
+            let mut copies = applied.box_copies.clone();
+            copies.sort_by_key(|(page, _)| *page);
+            Step::Batch {
+                redo: vec![change.clone()],
+                undo: copies
+                    .into_iter()
+                    .map(|(page, rect)| PdfChange::SetPageBox { pages: vec![page], which: *which, spec: BoxSpec::Rect(rect) })
                     .collect(),
             }
         }

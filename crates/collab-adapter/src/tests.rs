@@ -1844,3 +1844,126 @@ fn a_template_page_and_a_replaced_page_undo_and_redo_in_the_room() {
     assert!(!ada.redo().expect("the replace's redo runs").is_empty());
     assert!(ada.base().expect("the base saves").windows(5).any(|window| window == b"Other"), "the redo replaced them again");
 }
+
+/// The page order of a saved base, as the text each page shows, read through the engine.
+fn contents(bytes: Vec<u8>, pages: usize) -> Vec<String> {
+    let mut session = Session::new();
+    let id = session.open_new("check.pdf".to_owned(), Arc::new(bytes)).expect("the base opens");
+    (0..pages)
+        .map(|page| {
+            let extracted = session.extract(id, &[page]).expect("the page extracts");
+            let text = String::from_utf8_lossy(&extracted).to_string();
+            (1..=pages).find(|n| text.contains(&format!("Page {n}"))).map(|n| format!("Page {n}")).unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Every page's effective boxes of a saved base, in the engine's order.
+fn boxes(bytes: Vec<u8>) -> Vec<[[f64; 4]; 5]> {
+    PdfAdapter::open("boxes.pdf", bytes).expect("the base opens").page_boxes()
+}
+
+#[test]
+fn the_page_tree_remainder_converges_across_replicas() {
+    use pdfcraft_engine::{BoxSpec, PageBox};
+
+    let mut ada = open(3);
+    let mut bo = open(3);
+
+    // A move of two non-adjacent pages travels as one ordered change.
+    let moving = PdfChange::MovePages { pages: vec![0, 2], to: 3 };
+    ada.submit(Access::Edit, moving.clone()).expect("an editor moves two pages");
+    bo.apply(moving).expect("the accepted move");
+    assert_eq!(ada.view(), bo.view());
+    assert_eq!(contents(ada.save().expect("Ada saves"), 3), vec!["Page 2", "Page 1", "Page 3"]);
+    assert_eq!(contents(bo.save().expect("Bo saves"), 3), vec!["Page 2", "Page 1", "Page 3"], "both agree on the order");
+
+    // Reverse the pages among their positions.
+    let reverse = PdfChange::ReversePages { pages: vec![0, 1, 2] };
+    ada.submit(Access::Edit, reverse.clone()).expect("the reverse");
+    bo.apply(reverse).expect("the accepted reverse");
+    assert_eq!(contents(ada.save().expect("Ada saves"), 3), vec!["Page 3", "Page 1", "Page 2"]);
+    assert_eq!(ada.view(), bo.view());
+
+    // A blank page is built from its size, so every replica adds the same one.
+    let blank = PdfChange::InsertBlankPage { at: 1, width: 300.0, height: 400.0 };
+    ada.submit(Access::Edit, blank.clone()).expect("the blank page");
+    bo.apply(blank).expect("the accepted blank page");
+    assert_eq!(ada.page_count(), 4);
+    assert_eq!((ada.view().pages[1].width, ada.view().pages[1].height), (300.0, 400.0));
+    assert_eq!(ada.view(), bo.view());
+
+    // A crop box inset from the media box and a media box set whole cross alike.
+    let crop = PdfChange::SetPageBox { pages: vec![0, 2], which: PageBox::Crop, spec: BoxSpec::Margins([10.0, 20.0, 30.0, 40.0]) };
+    ada.submit(Access::Edit, crop.clone()).expect("the crop box");
+    bo.apply(crop).expect("the accepted crop box");
+    assert_eq!(ada.page_boxes()[0][1], [10.0, 20.0, 170.0, 260.0]);
+    assert_eq!(ada.page_boxes(), bo.page_boxes());
+
+    let media = PdfChange::SetPageBox { pages: vec![1], which: PageBox::Media, spec: BoxSpec::Rect([0.0, 0.0, 612.0, 792.0]) };
+    ada.submit(Access::Edit, media.clone()).expect("the media box");
+    bo.apply(media).expect("the accepted media box");
+    assert_eq!(ada.page_boxes()[1][0], [0.0, 0.0, 612.0, 792.0]);
+    assert_eq!(ada.page_boxes(), bo.page_boxes(), "both replicas agree on every box");
+
+    // A commenter may not touch the page tree, and a viewer may not either.
+    let mut commenter = open(3);
+    for change in [
+        PdfChange::MovePages { pages: vec![0], to: 2 },
+        PdfChange::ReversePages { pages: vec![0, 1] },
+        PdfChange::InsertBlankPage { at: 0, width: 200.0, height: 300.0 },
+        PdfChange::SetPageBox { pages: vec![0], which: PageBox::Crop, spec: BoxSpec::Remove },
+    ] {
+        assert!(matches!(commenter.submit(Access::Comment, change.clone()), Err(AdapterError::Forbidden)));
+        assert!(matches!(commenter.submit(Access::View, change), Err(AdapterError::Forbidden)));
+    }
+}
+
+#[test]
+fn the_page_tree_remainder_undoes_and_redoes_in_the_room() {
+    use crate::replica::{PdfReplica, Replica};
+    use pdfcraft_engine::{BoxSpec, PageBox};
+
+    // A move of non-adjacent pages is undone by the single-page moves that restore the order.
+    let mut ada = PdfReplica::new(live_session(&Arc::new(MockHub::new()), Access::Edit, "ada", Join::New), open(3)).expect("Ada joins");
+    ada.submit(&pdfcraft_engine::Edit::MovePages { pages: vec![0, 2], to: 3 }).expect("the move reaches the room");
+    assert_eq!(contents(ada.base().expect("the base saves"), 3), vec!["Page 2", "Page 1", "Page 3"]);
+    assert_eq!(ada.undo().expect("the undo runs").len(), 1, "one move puts the order back");
+    assert_eq!(contents(ada.base().expect("the base saves"), 3), vec!["Page 1", "Page 2", "Page 3"], "the undo restored the order");
+    assert_eq!(ada.redo().expect("the redo runs").len(), 1);
+    assert_eq!(contents(ada.base().expect("the base saves"), 3), vec!["Page 2", "Page 1", "Page 3"], "the redo moved them again");
+
+    // A reverse is its own inverse.
+    let mut ada =
+        PdfReplica::new(live_session(&Arc::new(MockHub::new()), Access::Edit, "ada-2", Join::New), open(3)).expect("Ada joins a fresh room");
+    ada.submit(&pdfcraft_engine::Edit::ReversePages { pages: vec![0, 1, 2] }).expect("the reverse reaches the room");
+    assert_eq!(contents(ada.base().expect("the base saves"), 3), vec!["Page 3", "Page 2", "Page 1"]);
+    assert_eq!(ada.undo().expect("the undo runs").len(), 1);
+    assert_eq!(contents(ada.base().expect("the base saves"), 3), vec!["Page 1", "Page 2", "Page 3"]);
+    assert_eq!(ada.redo().expect("the redo runs").len(), 1);
+    assert_eq!(contents(ada.base().expect("the base saves"), 3), vec!["Page 3", "Page 2", "Page 1"]);
+
+    // A blank page's undo deletes it where it went; its redo inserts it again.
+    let mut ada =
+        PdfReplica::new(live_session(&Arc::new(MockHub::new()), Access::Edit, "ada-3", Join::New), open(1)).expect("Ada joins a fresh room");
+    ada.submit(&pdfcraft_engine::Edit::InsertBlankPage { at: 1, width: 300.0, height: 400.0 }).expect("the blank page reaches the room");
+    assert_eq!(ada.view().pages.len(), 2);
+    assert_eq!(ada.undo().expect("the undo runs").len(), 1);
+    assert_eq!(ada.view().pages.len(), 1, "the blank page is gone");
+    assert_eq!(ada.redo().expect("the redo runs").len(), 1);
+    assert_eq!(ada.view().pages.len(), 2);
+    assert_eq!((ada.view().pages[1].width, ada.view().pages[1].height), (300.0, 400.0), "the redo added the same page back");
+
+    // A box change keeps every replaced box, so its undo puts each page's box back.
+    let mut ada =
+        PdfReplica::new(live_session(&Arc::new(MockHub::new()), Access::Edit, "ada-4", Join::New), open(2)).expect("Ada joins a fresh room");
+    ada.submit(&pdfcraft_engine::Edit::SetPageBox { pages: vec![0, 1], which: PageBox::Crop, spec: BoxSpec::Margins([10.0, 20.0, 30.0, 40.0]) })
+        .expect("the crop reaches the room");
+    assert_eq!(boxes(ada.base().expect("the base saves"))[0][1], [10.0, 20.0, 170.0, 260.0]);
+    assert_eq!(boxes(ada.base().expect("the base saves"))[1][1], [10.0, 20.0, 170.0, 260.0]);
+    assert_eq!(ada.undo().expect("the undo runs").len(), 2, "one box per page goes back");
+    assert_eq!(boxes(ada.base().expect("the base saves"))[0][1], [0.0, 0.0, 200.0, 300.0], "the first box is back");
+    assert_eq!(boxes(ada.base().expect("the base saves"))[1][1], [0.0, 0.0, 200.0, 300.0], "the second box is back");
+    assert_eq!(ada.redo().expect("the redo runs").len(), 1);
+    assert_eq!(boxes(ada.base().expect("the base saves"))[0][1], [10.0, 20.0, 170.0, 260.0], "the redo set the boxes again");
+}

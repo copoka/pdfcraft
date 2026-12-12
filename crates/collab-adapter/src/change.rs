@@ -10,7 +10,7 @@
 //! A `Texts` change is a whole string: `annotation.set_contents` and `field.set_value`. A change
 //! the projection cannot represent is refused here, before the document changes.
 
-use pdfcraft_engine::{BorderShape, LineEnding, Markup, NoteIcon, ReviewState, Shape, StampKind, Style};
+use pdfcraft_engine::{BorderShape, BoxSpec, LineEnding, Markup, NoteIcon, PageBox, ReviewState, Shape, StampKind, Style};
 use serde_json::{Map, Value, json};
 
 use crate::apply::AdapterError;
@@ -176,6 +176,16 @@ pub enum PdfChange {
     /// Replace the content of `pages` with `src_pages` of another PDF; the replaced pages keep
     /// their links, comments and bookmarks (increment 1.17).
     ReplacePages { pages: Vec<usize>, name: String, bytes: Vec<u8>, src_pages: Vec<usize> },
+    /// Move `pages` to position `to`, clamped to the end: one ordered change, in the order the
+    /// pages have now (increment 1.18).
+    MovePages { pages: Vec<usize>, to: usize },
+    /// Reverse `pages` among the positions they occupy; nothing else moves (increment 1.18).
+    ReversePages { pages: Vec<usize> },
+    /// Insert an empty page `width × height` points at `at` (clamped to the end, increment 1.18).
+    InsertBlankPage { at: usize, width: f64, height: f64 },
+    /// Set one page box on `pages`; the box each page had before is kept for the undo
+    /// (increment 1.18).
+    SetPageBox { pages: Vec<usize>, which: PageBox, spec: BoxSpec },
 }
 
 impl PdfChange {
@@ -196,6 +206,10 @@ impl PdfChange {
             Self::SpawnTemplate { .. } => "page.template.spawn",
             Self::SetTemplateHidden { .. } => "page.template.hidden",
             Self::ReplacePages { .. } => "page.replace",
+            Self::MovePages { .. } => "page.move",
+            Self::ReversePages { .. } => "page.reverse",
+            Self::InsertBlankPage { .. } => "page.insert_blank",
+            Self::SetPageBox { .. } => "page.box",
         }
     }
 
@@ -215,7 +229,11 @@ impl PdfChange {
             | Self::RestorePage { .. }
             | Self::SpawnTemplate { .. }
             | Self::SetTemplateHidden { .. }
-            | Self::ReplacePages { .. } => ChangeClass::Structural,
+            | Self::ReplacePages { .. }
+            | Self::MovePages { .. }
+            | Self::ReversePages { .. }
+            | Self::InsertBlankPage { .. }
+            | Self::SetPageBox { .. } => ChangeClass::Structural,
         }
     }
 
@@ -230,6 +248,31 @@ impl PdfChange {
     pub fn check(&self) -> Result<(), AdapterError> {
         match self {
             Self::AddAnnotation { mark, .. } => mark.check(),
+            Self::RotatePages { pages, .. } | Self::DeletePages { pages } | Self::DuplicatePages { pages, .. } | Self::MovePages { pages, .. } => {
+                named_pages(pages)
+            }
+            Self::SetPageBox { pages, which, spec } => {
+                named_pages(pages)?;
+                if *which == PageBox::Media && matches!(spec, BoxSpec::Remove) {
+                    return Err(AdapterError::Invalid("the media box can't be removed".into()));
+                }
+                match spec {
+                    BoxSpec::Remove => Ok(()),
+                    BoxSpec::Rect(rect) => PdfSchema::check_box_rect(*rect),
+                    BoxSpec::Margins(margins) => PdfSchema::check_margins(*margins),
+                }
+            }
+            Self::ReversePages { pages } => {
+                named_pages(pages)?;
+                let mut slots = pages.clone();
+                slots.sort_unstable();
+                slots.dedup();
+                if slots.len() < 2 {
+                    return Err(AdapterError::Invalid("reversing needs at least two pages".into()));
+                }
+                Ok(())
+            }
+            Self::InsertBlankPage { width, height, .. } => PdfSchema::check_page_size(*width, *height),
             Self::SpawnTemplate { name, .. } | Self::SetTemplateHidden { name, .. } => PdfSchema::check_bytes(Kind::Document, Property::Name, name),
             Self::ReplacePages { pages, name, bytes, src_pages } => {
                 PdfSchema::check_bytes(Kind::Document, Property::Name, name)?;
@@ -276,6 +319,14 @@ impl PdfChange {
                 hidden: value.get("hidden").and_then(Value::as_bool).ok_or(AdapterError::Missing("hidden"))?,
             }),
             "page.replace" => replace_from(value),
+            "page.move" => Ok(Self::MovePages { pages: pages_field(value)?, to: index(value, "to")? }),
+            "page.reverse" => Ok(Self::ReversePages { pages: pages_field(value)? }),
+            "page.insert_blank" => Ok(Self::InsertBlankPage {
+                at: position(value)?,
+                width: finite(required(value, "width")?, "width")?,
+                height: finite(required(value, "height")?, "height")?,
+            }),
+            "page.box" => box_from(value),
             other => Err(AdapterError::Unsupported(format!("the change `{other}`"))),
         }
     }
@@ -328,6 +379,14 @@ impl PdfChange {
             Self::SetTemplateHidden { name, hidden } => json!({"action": self.action(), "name": name, "hidden": hidden}),
             Self::ReplacePages { pages, name, bytes, src_pages } => {
                 json!({"action": self.action(), "pages": pages, "name": name, "bytes": base64_encode(bytes), "src_pages": src_pages})
+            }
+            Self::MovePages { pages, to } => json!({"action": self.action(), "pages": pages, "to": to}),
+            Self::ReversePages { pages } => json!({"action": self.action(), "pages": pages}),
+            Self::InsertBlankPage { at, width, height } => {
+                json!({"action": self.action(), "at": at, "width": width, "height": height})
+            }
+            Self::SetPageBox { pages, which, spec } => {
+                json!({"action": self.action(), "pages": pages, "box": box_name(*which), "spec": box_spec_value(*spec)})
             }
         }
     }
@@ -432,6 +491,52 @@ fn pages_field(value: &Value) -> Result<Vec<usize>, AdapterError> {
     }
     let single = value.get("page").or_else(|| value.get("source")).ok_or(AdapterError::Missing("pages"))?;
     single.as_u64().and_then(|n| usize::try_from(n).ok()).map(|page| vec![page]).ok_or(AdapterError::Type("pages"))
+}
+
+/// A structural change needs at least one page: an empty list is a body that means nothing.
+fn named_pages(pages: &[usize]) -> Result<(), AdapterError> {
+    if pages.is_empty() { Err(AdapterError::Invalid("the change names no page".into())) } else { Ok(()) }
+}
+
+/// The position an insert takes: the `at` of the increment 1.18 wire, or the page the earlier
+/// wire addressed.
+fn position(value: &Value) -> Result<usize, AdapterError> {
+    if value.get("at").is_some() { index(value, "at") } else { index(value, "page") }
+}
+
+/// A page box change: the box by its name and the spec that sets, resets or insets it.
+fn box_from(value: &Value) -> Result<PdfChange, AdapterError> {
+    let name = value.get("box").or_else(|| value.get("which")).and_then(Value::as_str).ok_or(AdapterError::Missing("box"))?;
+    let which = PageBox::from_name(name).ok_or_else(|| AdapterError::Unsupported(format!("the page box `{name}`")))?;
+    let spec = required(value, "spec")?;
+    let spec = if spec.get("remove").and_then(Value::as_bool) == Some(true) {
+        BoxSpec::Remove
+    } else if spec.get("rect").is_some() {
+        BoxSpec::Rect(number_array::<4>(spec, "rect")?)
+    } else if spec.get("margins").is_some() {
+        BoxSpec::Margins(number_array::<4>(spec, "margins")?)
+    } else {
+        return Err(AdapterError::Missing("spec"));
+    };
+    Ok(PdfChange::SetPageBox { pages: pages_field(value)?, which, spec })
+}
+
+const fn box_name(which: PageBox) -> &'static str {
+    match which {
+        PageBox::Media => "media",
+        PageBox::Crop => "crop",
+        PageBox::Bleed => "bleed",
+        PageBox::Trim => "trim",
+        PageBox::Art => "art",
+    }
+}
+
+fn box_spec_value(spec: BoxSpec) -> Value {
+    match spec {
+        BoxSpec::Remove => json!({"remove": true}),
+        BoxSpec::Rect(rect) => json!({"rect": rect}),
+        BoxSpec::Margins(margins) => json!({"margins": margins}),
+    }
 }
 
 fn index(value: &Value, key: &'static str) -> Result<usize, AdapterError> {
@@ -900,6 +1005,16 @@ mod tests {
                 "page.replace",
                 Structural,
             ),
+            (PdfChange::MovePages { pages: vec![0, 2], to: 3 }, "page.move", Structural),
+            (PdfChange::ReversePages { pages: vec![0, 2] }, "page.reverse", Structural),
+            (PdfChange::InsertBlankPage { at: 1, width: 300.0, height: 400.0 }, "page.insert_blank", Structural),
+            (
+                PdfChange::SetPageBox { pages: vec![0], which: PageBox::Crop, spec: BoxSpec::Margins([10.0, 20.0, 30.0, 40.0]) },
+                "page.box",
+                Structural,
+            ),
+            (PdfChange::SetPageBox { pages: vec![1], which: PageBox::Media, spec: BoxSpec::Rect([0.0, 0.0, 612.0, 792.0]) }, "page.box", Structural),
+            (PdfChange::SetPageBox { pages: vec![2], which: PageBox::Trim, spec: BoxSpec::Remove }, "page.box", Structural),
         ]
     }
 
@@ -938,6 +1053,40 @@ mod tests {
             "shape": {"kind": "text_box", "rect": [0, 0, 10, 10], "font_size": 5000}, "contents": "", "author": "ada"
         });
         assert!(matches!(PdfChange::from_value(&over_bound), Err(AdapterError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_page_tree_change_outside_its_bounds_is_refused_before_the_wire() {
+        // A structural change with no page means nothing.
+        assert!(matches!(PdfChange::MovePages { pages: vec![], to: 0 }.check(), Err(AdapterError::Invalid(_))));
+        assert!(matches!(
+            PdfChange::SetPageBox { pages: vec![], which: PageBox::Crop, spec: BoxSpec::Remove }.check(),
+            Err(AdapterError::Invalid(_))
+        ));
+        // Reversing fewer than two pages would change nothing.
+        assert!(matches!(PdfChange::ReversePages { pages: vec![1, 1] }.check(), Err(AdapterError::Invalid(_))));
+        PdfChange::ReversePages { pages: vec![0, 1] }.check().expect("two pages reverse");
+        // A blank page is bounded by Annex C.
+        PdfChange::InsertBlankPage { at: 0, width: crate::schema::MAX_PAGE_PT, height: 300.0 }.check().expect("the limit passes");
+        assert!(matches!(PdfChange::InsertBlankPage { at: 0, width: 0.0, height: 300.0 }.check(), Err(AdapterError::Invalid(_))));
+        assert!(matches!(PdfChange::InsertBlankPage { at: 0, width: 1.0, height: 20_000.0 }.check(), Err(AdapterError::Invalid(_))));
+        // A box needs a real rectangle or non-negative margins, and the media box cannot be removed.
+        assert!(matches!(
+            PdfChange::SetPageBox { pages: vec![0], which: PageBox::Crop, spec: BoxSpec::Rect([0.0, 0.0, 0.5, 10.0]) }.check(),
+            Err(AdapterError::Invalid(_))
+        ));
+        assert!(matches!(
+            PdfChange::SetPageBox { pages: vec![0], which: PageBox::Crop, spec: BoxSpec::Margins([-1.0, 0.0, 0.0, 0.0]) }.check(),
+            Err(AdapterError::Invalid(_))
+        ));
+        assert!(matches!(
+            PdfChange::SetPageBox { pages: vec![0], which: PageBox::Media, spec: BoxSpec::Remove }.check(),
+            Err(AdapterError::Invalid(_))
+        ));
+        // A body read from the wire is refused by the same gate.
+        let bad = json!({"action": "page.insert_blank", "at": 0, "width": -1, "height": 300});
+        let change = PdfChange::from_value(&bad).expect("the body reads, its bounds are the change's");
+        assert!(change.check().is_err());
     }
 
     #[test]
