@@ -6888,3 +6888,32 @@ of 42, `clippy --all-targets --no-deps -D warnings` green for the adapter and `p
 
 Next: the cabinet's commit and role changes (`adapters.md`); move the pin to #8139's merge commit
 when it lands.
+
+## Increment 1.12: the cabinet's commit and one role rule (2026-12-12)
+
+`crates/collab-adapter/src/commit.rs` carries the app-side half of `adapters.md` §5.
+`CommitRequest` holds the room's base, its SHA-256, the room's version and the etag it replaces;
+`callback()` is the cabinet body `{fileId, bytes(base64), sha256, version, expectedVersion}` (no
+`expectedVersion` on the first commit) and `idempotency_key()` is `fileId:version:sha256`.
+`Cabinet` is the transport the app plugs in — plain `http://` today, `craft-cloud` later — and
+`CabinetError::Stale` is the `409` (`status()`). `CabinetLink` keeps the cabinet's `{version, etag}`
+for one file and advances it only on `committed`, so a refused commit is the room staying dirty and
+the save conflict; `from_copy` seeds the link from a restart that read `CABINET`. The commit lock
+and the publication queue remain the caller's; the control-plane daemon is still on
+`feature/realtime-collaboration`, not in this tree.
+
+The role gate is one rule for both classes: `Access::may_change` (viewer nothing, commenter
+annotation changes only) gates `PdfAdapter::submit` and `PdfSession::submit`, and `Access::may_edit`
+gates the text path — so a commenter's structural change is refused before the relay sequences it,
+and the relay still refuses a viewer again. `xtask/src/layers.rs` now lists the same-layer edge
+`ui-egui -> collab-adapter` (presence row, room driver) as allowed, so `cargo xtask layers` is green
+again.
+
+Gate on `agents`: `fmt --all -- --check` clean, `metadata --locked` OK (lock lists the already-in-tree
+`base64 0.23`/`sha2 0.11`), `test -p pdfcraft-collab-adapter` 48 of 48, `clippy` green for the
+adapter and `pdfcraft-ui-egui` (`-D warnings`), `test -p pdfcraft-ui-egui --test it` 1720 of 1720
+(9 ignored; the `--lib` red is the known host `open_worker` LibreOffice case), `cargo xtask layers`
+40 crates OK, xtask 76 of 76. `.github` and `bd573ed6` untouched; `origin/main` is 0 behind.
+
+Next: wire `CabinetLink` into the hosted session's Save (the app-side caller keeps the commit lock
+and the publication queue), and move the pin to #8139's merge commit when it lands.

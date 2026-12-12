@@ -478,3 +478,38 @@ reversal and repeat, a comment body converging, the inverse undo, the unknown-te
 gate, the journaled text tail), `clippy` green for the adapter and `pdfcraft-ui-egui` (all targets,
 `-D warnings`), `test -p pdfcraft-ui-egui --test it` 1720 of 1720 (9 ignored). `origin/main` is 0
 behind; the fork PR `copoka/pdfcraft#2` carries the same tree.
+
+## Increment 1.12: the cabinet's commit and one role rule (2026-12-12)
+
+`crates/collab-adapter/src/commit.rs` is the app-side half of §5. `CommitRequest` is one commit as
+the cabinet receives it — the room's base bytes, their SHA-256, the room's version and the etag of
+the copy it replaces — and `callback()` builds the contract body
+`{fileId, bytes(base64), sha256, version, expectedVersion}` (`expectedVersion` is absent on a
+file's first commit), with the idempotency key `fileId:version:sha256`. `Cabinet` is the transport
+the app plugs in, so the adapter names no URL; `CabinetError` carries a stale etag as `Stale` and
+its `status()` is the contract's `409`. `CabinetLink::commit` advances the held `{version, etag}`
+only on `committed`, so a refused commit is exactly the room staying dirty and the interface's
+conflict answer; a link built with `from_copy` (a restart that read `CABINET`) names the copy it
+replaces on its next commit. The short commit lock and the publication queue stay the caller's, as
+the plan puts them app-side; the daemon that also hosts the control plane is still on
+`feature/realtime-collaboration`, not in this tree.
+
+The role gate is now one rule for both classes: `Access::may_change` (a viewer writes nothing, a
+commenter only annotation changes) is used by `PdfAdapter::submit` and `PdfSession::submit`, and
+`Access::may_edit` holds a commenter to the annotation text and `PdfSession::writable` to it, so the
+structural path is a change like any other — the page-tree scope orders it, it does not widen the
+role. The relay still refuses a viewer again (`SessionError::ReadOnly`).
+
+`xtask/src/layers.rs` lists the same-layer edge `ui-egui -> collab-adapter` (the presence row and
+the room driver of increments 1.9–1.10) as allowed: the adapter carries the PDF projection and no
+UI toolkit, and `cargo xtask layers` is green again.
+
+Gate on `agents`: `fmt --all -- --check` clean, `metadata --locked` OK (the lock records the two
+already-in-tree crates: `base64 0.23`, `sha2 0.11`), `test -p pdfcraft-collab-adapter` 48 of 48
+(six new cases: the callback body and its idempotency key, the stale-etag `409` leaving the link
+alone, two accepted commits chaining the etag, the room's base committed and reopened, the role
+matrix over both classes, a refused structural change never reaching the relay), `clippy` green for
+the adapter and `pdfcraft-ui-egui` (all targets, `-D warnings`), `test -p pdfcraft-ui-egui --test
+it` 1720 of 1720 (9 ignored; the `--lib` red is the known host `open_worker` LibreOffice case),
+`cargo xtask layers` OK (40 crates) and the xtask suite 76 of 76. `.github` and the `bd573ed6` pin
+are untouched; `origin/main` is 0 behind.
