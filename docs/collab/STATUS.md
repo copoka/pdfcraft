@@ -6742,7 +6742,9 @@ Gate on `agents` (env at the pinned `866aff71` catalogs and `craft-fonts`): `fmt
 493 lib tests green single-threaded (the LibreOffice `open_worker` case skipped as the known host
 red), 1717 `tests/it` tests green (9 ignored), including `tests/it/presence.rs`. `cargo xtask ci`
 is 9 of 11 with the same two host-environment reds as the 2026-12-11 run (upstream
-`crates/render` clippy, LibreOffice conversion), not this change.
+`crates/render` clippy, LibreOffice conversion), not this change. The code head gated is
+`6f12a9443`; the commits above it on this branch (the README-only `origin/main` merge and this
+record) change no code.
 
 `origin/main` moved to `4ba163843` (two README docs commits) and is merged as `c78390cb4`
 (0 behind, 16 ahead); the fork PR `copoka/pdfcraft#2` carries the same tree. Next: the contracts
