@@ -544,3 +544,12 @@ the adapter and `pdfcraft-ui-egui` (all targets, `-D warnings`), `test -p pdfcra
 it` 1722 of 1722 (9 ignored) including the two new UI cases (Save commits and writes no file; a
 stale etag leaves the room dirty, records the conflict and publishes nothing). `.github` and the
 `bd573ed6` pin are untouched; `origin/main` is 0 behind.
+
+## Increment 1.14: the Save publishes the room's replica (2026-12-12)
+
+`commit.rs` gains the `RoomBase` seam: the bytes a commit carries as the room's base. Its one
+implementation is `PdfAdapter::save`, so the cabinet's copy is precisely what every participant
+applied; `SessionSave::save_room` publishes through it, and a replica that cannot write its bytes
+is a refusal rather than a fallback. In the app, `DocView::attach_room_base` marks that the
+document's edit path joined the session, and Save takes that base instead of `document_bytes`;
+a document without a replica keeps the increment 1.13 path. The pin and `.github` are untouched.

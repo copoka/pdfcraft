@@ -6947,3 +6947,31 @@ are untouched; `origin/main` is 0 behind.
 Next: take the session's base from the room's replica rather than the window's build (the adapter's
 `PdfAdapter::save` is already the room's base) when the app's edit path joins the session, and move
 the pin to `#8139`'s merge commit when it lands.
+
+## Increment 1.14: the Save publishes the room's replica (2026-12-12)
+
+`crates/collab-adapter/src/commit.rs` names the seam the increment 1.13 record left open:
+`RoomBase` is "the room's bytes as Commit writes them", implemented for `PdfAdapter` as exactly
+`save()` — the base every participant applied. `SessionSave::save_room` publishes through it: an
+accepted commit is the replica's copy, and a replica that cannot write its bytes is a `Refused`
+answer, never a silent fallback to the window's build. `CommitRequest` is unchanged; its bytes now
+come from the replica.
+
+In `pdfcraft-ui-egui`, `DocView` gains `room_base`/`attach_room_base` (and `room_base()`), and a
+hosted session's File › Save with one attached commits `RoomBase::base()` instead of
+`document_bytes`: the window's build and its WillSave path are not consulted, because the cabinet's
+copy is the room's, not this window's. The name still comes from the open document, and `committed`
+marks it saved by reopening those same bytes. A document with no room replica keeps the increment
+1.13 path unchanged (Save As/Copy and a single-user document stay ordinary saves).
+
+Gate on `agents` (`CRAFT_I18N_DIR`, `CRAFT_FONTS_DIR`, `umask 022`): `fmt --all -- --check` clean,
+`metadata --locked` OK, `test -p pdfcraft-collab-adapter` 56 of 56 (the room's base after a remote
+edit reaches the cabinet and reopens with the comment; a stale room base is the `409`, the link
+unnumbered, nothing published), `clippy` green for the adapter and `pdfcraft-ui-egui` (all targets,
+`-D warnings`), `test -p pdfcraft-ui-egui --test it` 1724 of 1724 (9 ignored), including
+`a_hosted_session_save_publishes_the_rooms_base` (the cabinet receives the replica's bytes, not the
+window's build) and `a_stale_room_base_leaves_the_room_dirty_and_a_save_conflict`. `cargo xtask
+layers` 40 crates OK. `.github` and the `bd573ed6` pin are untouched; `origin/main` is 0 behind.
+
+Next: feed the app's edit path into the session's replica (the page edits go through `PdfSession`
+and its `room_base`), then move the pin to `#8139`'s merge commit when it lands.
