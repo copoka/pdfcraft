@@ -553,3 +553,32 @@ applied; `SessionSave::save_room` publishes through it, and a replica that canno
 is a refusal rather than a fallback. In the app, `DocView::attach_room_base` marks that the
 document's edit path joined the session, and Save takes that base instead of `document_bytes`;
 a document without a replica keeps the increment 1.13 path. The pin and `.github` are untouched.
+
+## Increment 1.15: the app's edit path through the room's replica (2026-12-12)
+
+`crates/collab-adapter/src/replica.rs` closes the gap 1.14 left open. `Replica` is the seam the
+window calls: `submit` maps one engine `Edit` onto a `PdfChange` (a comment, a reply, a field
+value, a page rotation, a delete or a duplicate), submits it through the joined `PdfSession`,
+applies the accepted change to the session's `PdfAdapter` and returns the edit the window applies
+— a comment carries the `/NM` the room names, the two whole-string properties carry the value
+`Texts` resolved. `receive` takes one entry the transport handed over, applies it to the same
+replica and returns the window edit that shows it; `catch_up` reads the in-process relay's tail
+(the relay has no push channel) and drains what a join replayed. `PdfReplica::new` replays the
+join's tail first, so a late joiner starts from the room. A comment or style outside the
+projection (`ink`, `stamp`, `line`, fill and border properties, multi-page edits) is refused
+before the document changes.
+
+In `pdfcraft-engine`, `Session::apply_remote` applies a room change without keeping a local
+snapshot: the room's document is the authority, so local undo is an inverse operation and a
+snapshot taken before someone else's edit would revert it. In `pdfcraft-ui-egui`,
+`DocView::attach_replica`/`replica()` mark the edit path joined the session; `apply_edit` submits
+before the window changes, and `PdfCraftApp::poll_room_edits` applies what the relay accepted
+(`room_tick` probes every eight presence reads). Save takes the replica's base, not the window's
+build. A document without a replica is unchanged.
+
+Gate on `agents` (`CRAFT_I18N_DIR`, `CRAFT_FONTS_DIR`, `umask 022`): `fmt --all -- --check`
+clean, `metadata --locked` OK, `test -p pdfcraft-collab-adapter` 57 of 57, `test -p
+pdfcraft-engine` 60 of 60, `clippy` green for the adapter and `pdfcraft-ui-egui` (all targets,
+`-D warnings`), `test -p pdfcraft-ui-egui --test it` 1727 of 1727 (9 ignored), including a local
+edit reaching the other replica, a remote edit reaching the window, and a single-user document
+keeping the ordinary path; `cargo xtask layers` 40 crates OK. `.github` and `bd573ed6` untouched.

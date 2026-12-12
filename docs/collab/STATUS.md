@@ -6975,3 +6975,34 @@ layers` 40 crates OK. `.github` and the `bd573ed6` pin are untouched; `origin/ma
 
 Next: feed the app's edit path into the session's replica (the page edits go through `PdfSession`
 and its `room_base`), then move the pin to `#8139`'s merge commit when it lands.
+
+## Increment 1.15: the app's edit path through the room's replica (2026-12-12)
+
+`crates/collab-adapter/src/replica.rs` makes the room's replica the window's edit path.
+`Replica`/`PdfReplica` own a joined `PdfSession` and the `PdfAdapter` it edits; `submit` maps an
+engine `Edit` to a `PdfChange` (comment add/reply/status/delete, field value, page rotate/delete/
+duplicate), submits it through the session, applies the accepted change to the replica and returns
+the window edit — a comment with the `/NM` the room named, a whole-string property with the value
+`Texts` resolved. `receive` takes one transport entry and returns the edit that shows it;
+`catch_up` reads the in-process relay's tail; `PdfReplica::new` replays the join tail first. An
+edit outside the projection (ink/stamp/line, style beyond colour/opacity/width, multi-page) is
+refused before the document changes. Two additive model facts: `AnnotationNode.index` (the engine
+address) and `PdfView::annotation_at`.
+
+`pdfcraft-engine` gains `Session::apply_remote`: the same validation, refresh, notices and dirty
+flag as `apply`, but no local snapshot — the room is the authority, so undo is an inverse
+operation and a stale snapshot must not revert a peer. In `pdfcraft-ui-egui`, `DocView` gains
+`attach_replica`/`replica()`; `apply_edit` submits before the window changes and uses
+`apply_remote`; `PdfCraftApp::poll_room_edits` applies the relay's tail on the `room_tick` cadence
+(every eight presence reads), and Save publishes `Replica::base()`. A document without a replica
+keeps the single-user path unchanged.
+
+Gate on `agents` (`CRAFT_I18N_DIR`, `CRAFT_FONTS_DIR`, `umask 022`): `fmt --all -- --check`
+clean, `metadata --locked` OK, `test -p pdfcraft-collab-adapter` 57 of 57, `test -p
+pdfcraft-engine` 60 of 60, `clippy` green for the adapter and `pdfcraft-ui-egui` (all targets,
+`-D warnings`), `test -p pdfcraft-ui-egui --test it` 1727 of 1727 (9 ignored) including
+`room_edit`'s local→peer, remote→window and single-user cases, `cargo xtask layers` 40 crates OK.
+`.github` and the `bd573ed6` pin are untouched; `origin/main` is 0 behind.
+
+Next: move the pin to `#8139`'s merge commit when it lands, then widen `PdfChange` (ink, stamp,
+line, and multi-page structural edits) and the room's undo.
