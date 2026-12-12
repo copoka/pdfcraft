@@ -789,3 +789,30 @@ xtask layers` 40 crates OK. `.github` and the `bd573ed6` pin are untouched.
 
 Next: the cabinet's HTTP callback behind `Cabinet` so a shell can attach `HostDriver` with a real
 publication target; the pin moves when `#8139` lands (still OPEN).
+
+## Increment 1.23: the cabinet's HTTP callback behind `Cabinet` (2026-12-12)
+
+`crates/collab-adapter/src/http.rs` is the commit endpoint as a `Cabinet`, so a shell hands
+`RoomLoop`/`Control`/`CabinetLink` a real publication target instead of a test double. `HttpCabinet`
+parses a plain `http://host[:port]/path` URL (a `https://` one is refused, not downgraded: TLS and
+the page's `fetch` are `craft-cloud`'s half), sends the `CommitRequest::callback()` body as
+`POST` JSON with an optional bearer token, and maps the answer back: `200/201` with
+`{version, etag}` is `Committed`, `409` is `Stale {expected, actual}` with the copy the cabinet
+names, anything else is a retryable `Unavailable`. It owns no version and no timer — the link and
+the queue stay where 1.12/1.20 put them — and uses `std` only (the licence rule allows no new
+dependency, so no HTTP crate and no new pin). The module is `#[cfg(not(target_arch = "wasm32"))]`,
+so the browser host keeps its page bridge and the wasm check is unaffected.
+
+Tests: adapter 90/90 — the callback's `POST` body carries `fileId`, `version`, the bytes' `sha256`
+and, on the second commit, `expectedVersion`; a `409` names both copies; and `HostDriver` over
+`BridgeHost` joins, accepts an edit, commits, and the room's base reaches a real loopback HTTP
+endpoint, whose `committed` answer the peer sees as `Published`. Gate on `agents`
+(`CRAFT_I18N_DIR`, `CRAFT_FONTS_DIR`, `umask 022`): `fmt --all -- --check` and `metadata --locked`
+clean, `clippy -p pdfcraft-collab-adapter --all-targets --no-deps -D warnings` green, the wasm32
+check of the adapter green. `cargo xtask ci` passes 9 of 11 steps; the two reds are the known host
+ones (upstream `crates/render` under clippy 1.99, the LibreOffice `open_worker` test), equal to
+`origin/main` (`git diff origin/main` on both files is empty). `.github` and the `bd573ed6` pin are
+untouched; `origin/main` `217586c32` is merged (`0` behind).
+
+Next: attach the desktop host and the HTTP cabinet in the app's `room_tick` behind the `collab`
+feature, then the pin move when `#8139` lands (still OPEN).

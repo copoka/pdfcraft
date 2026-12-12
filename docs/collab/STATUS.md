@@ -6577,3 +6577,27 @@ adapter (all targets), wasm32 check of the adapter green, `cargo xtask layers` 4
 
 Next: the cabinet's HTTP callback behind `Cabinet` for a real publication target; the pin moves
 when `#8139` lands (still OPEN).
+
+## Increment 1.23: the cabinet's HTTP callback behind `Cabinet` (2026-12-12)
+
+`crates/collab-adapter/src/http.rs` is the cabinet's commit endpoint as a `Cabinet`: a plain
+`http://host[:port]/path` URL, the `CommitRequest::callback()` body posted as JSON (optional
+bearer token), `200/201 {version, etag}` as `Committed`, `409` as `Stale {expected, actual}`
+with the copy the cabinet names, and everything else a retryable `Unavailable`. It keeps no
+version and no timer; `CabinetLink`, `SessionSave`, `Control` and `RoomLoop` are unchanged, so
+the queue and the pin stay where they were. `https://` is refused (TLS is `craft-cloud`), and the
+module is `#[cfg(not(target_arch = "wasm32"))]`; the browser keeps its page bridge.
+
+Tests: adapter 90/90 (two new: the callback's body and the `409` mapping; `HostDriver` over
+`BridgeHost` publishes the room's base to a real loopback HTTP endpoint and the peer sees
+`Published`). Gate on `agents` (`CRAFT_I18N_DIR`, `CRAFT_FONTS_DIR`, `umask 022`): fmt and
+`metadata --locked` clean, adapter clippy `--all-targets -D warnings` green, wasm32 check green,
+`cargo xtask layers` 40 crates OK. Full `cargo xtask ci` passes 9 of 11: the clippy red is
+upstream `crates/render` under 1.99 (`needless_borrows_for_generic_args`) and the test red is the
+LibreOffice `open_worker` case — both files are `git diff origin/main` empty, i.e. host/env
+failures, not this increment. `.github` and the `bd573ed6` pin untouched; `origin/main`
+`217586c32` is 0 behind. Truth `collab/integration`, fork PR `copoka/pdfcraft#2` (#9753, head
+`feat/collab-adapter-projection`, MERGEABLE).
+
+Next: attach the desktop host and the HTTP cabinet in the app's `room_tick` behind the `collab`
+feature; move the pin to the merge commit when `#8139` lands (still OPEN).
