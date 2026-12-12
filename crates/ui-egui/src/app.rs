@@ -882,6 +882,7 @@ impl PdfCraftApp {
         }
         self.script_tick(ctx);
         self.control_logic(ctx);
+        self.room_tick(ctx);
         self.autosave_tick(ctx, web_time::Instant::now());
         // Reload documents whose files a build rewrote (#431).
         #[cfg(not(target_arch = "wasm32"))]
@@ -933,6 +934,31 @@ impl PdfCraftApp {
         self.reopen_returned_rename(ctx);
         self.settle_presign(ctx);
         self.sync_titles(ctx);
+    }
+
+    /// Drive each shared document's live room: announce the page the reader turned to, read the
+    /// room on the pump's cadence, and hand it to the presence pane. A single-user document has
+    /// no pump and this does nothing, so its frames are unchanged.
+    fn room_tick(&mut self, ctx: &egui::Context) {
+        let elapsed = ctx.input(|input| std::time::Duration::from_secs_f32(input.stable_dt));
+        let mut shared = false;
+        for view in &mut self.views {
+            let page = view.view.current;
+            let Some(pump) = view.room.as_mut() else { continue };
+            shared = true;
+            let step = pump.tick(elapsed, page);
+            if let Some(result) = step.room {
+                match result {
+                    Ok(room) => view.presence.sync_room(&room),
+                    Err(error) => view.presence.sync_failed(error.to_string()),
+                }
+            }
+        }
+        if shared {
+            // The pump polls rather than waits for a push: keep the cadence alive while a shared
+            // document is open. A single-user app still sleeps between frames.
+            ctx.request_repaint_after(pdfcraft_collab_adapter::ROOM_INTERVAL);
+        }
     }
 
     fn ui_unguarded(&mut self, ui: &mut egui::Ui) {

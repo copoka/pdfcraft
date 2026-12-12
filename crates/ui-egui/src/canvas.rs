@@ -172,6 +172,9 @@ pub struct DocView {
     /// Who else is in this document, their selections and the connection's state. A single-user
     /// document is an empty [`crate::presence::PresenceView`], which draws nothing.
     pub presence: crate::presence::PresenceView,
+    /// The live room's driver, when this document is shared; `None` for a single-user document.
+    /// It publishes this view's page and reads the room on its cadence, feeding `presence`.
+    pub(crate) room: Option<pdfcraft_collab_adapter::RoomPump>,
     /// The momentary tools (Space for the Hand, with Cmd or Alt the Zoom), held across passes by the tool host.
     pub(crate) momentary: Momentary,
     /// The navigation options `momentary` was made with: its Hand and Zoom tools keep them, so a change of the user's
@@ -566,6 +569,15 @@ impl DocView {
         self.view.current
     }
 
+    /// Attach the driver of a joined live session: the view announces the page it turns to and
+    /// its presence pane takes the room from the transport. A single-user document has no driver
+    /// and draws no participants row, exactly as before.
+    pub fn attach_room(&mut self, pump: pdfcraft_collab_adapter::RoomPump) {
+        let me = pump.local();
+        self.presence = crate::presence::PresenceView::join(me.name, crate::presence::role_of(me.access));
+        self.room = Some(pump);
+    }
+
     /// The fit the view keeps as it resizes.
     pub fn fit(&self) -> Fit {
         self.view.fit
@@ -614,6 +626,7 @@ impl DocView {
             shown_boxes: Default::default(),
             session: PageSession::new(info, highlight_fields),
             presence: crate::presence::PresenceView::single(),
+            room: None,
             momentary: Momentary::new(NavigationOptions::default()),
             momentary_options: NavigationOptions::default(),
             revisions: PageRevisions::default(),

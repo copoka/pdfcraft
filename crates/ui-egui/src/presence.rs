@@ -97,6 +97,15 @@ impl Peer {
     }
 }
 
+/// The interface role a contract access grants. The relay decides the access; this only names it.
+pub(crate) fn role_of(access: pdfcraft_collab_adapter::Access) -> Role {
+    match access {
+        pdfcraft_collab_adapter::Access::View => Role::Viewer,
+        pdfcraft_collab_adapter::Access::Comment => Role::Commenter,
+        pdfcraft_collab_adapter::Access::Edit => Role::Editor,
+    }
+}
+
 /// A participant of the live room (`pdfcraft_collab_adapter::RoomPeer`) as the pane draws it.
 /// A peer that has published no page yet shows the first page: the row's number is cosmetic, the
 /// page it names is the last one the session carried.
@@ -104,11 +113,7 @@ fn peer_of(peer: &pdfcraft_collab_adapter::RoomPeer) -> Peer {
     Peer {
         id: peer.id.clone(),
         name: peer.name.clone(),
-        role: match peer.access {
-            pdfcraft_collab_adapter::Access::View => Role::Viewer,
-            pdfcraft_collab_adapter::Access::Comment => Role::Commenter,
-            pdfcraft_collab_adapter::Access::Edit => Role::Editor,
-        },
+        role: role_of(peer.access),
         page: peer.page.unwrap_or(0),
         selection: peer.selection.as_ref().map(|selection| Selection { page: selection.page, rects: selection.rects.clone() }),
     }

@@ -1,10 +1,13 @@
 //! The participants row in the Comments panel: a single-user document shows none, a live room
 //! lists its people with roles and pages, marks a restricted reader, and reports the connection.
 
+use std::sync::Arc;
+
+use craft_live::{DocumentId, Join, MockHub};
 use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use pdfcraft_collab_adapter::{Access, PageSelection, Room, RoomPeer};
+use pdfcraft_collab_adapter::{Access, PageSelection, PdfSession, Room, RoomPeer, RoomPump};
 use pdfcraft_ui_egui::PdfCraftApp;
 use pdfcraft_ui_egui::presence::{Peer, PresenceView, Role as MemberRole, SyncState};
 
@@ -81,6 +84,39 @@ fn a_joined_session_fills_the_room_from_the_live_feed() {
     h.get_by_role_and_label(Role::Status, "Live");
     h.get_by_label("Page 2");
     assert_eq!(h.state().views[0].presence.peers()[0].selection.as_ref().map(|selection| selection.page), Some(1));
+}
+
+#[test]
+fn a_live_transport_fills_the_panel_and_announces_a_page_turn() {
+    // Two clients on the in-process relay the adapter pins: Bo publishes a page and a selection,
+    // Ada is this app and drives a `RoomPump` over a joined `PdfSession`.
+    let hub = Arc::new(MockHub::new());
+    let document = DocumentId::new("presence-transport");
+    let bo = PdfSession::join(Arc::clone(&hub), document.clone(), "Bo", Access::Comment, Join::New).expect("Bo joins");
+    bo.publish_page(1).expect("Bo's page publishes");
+    bo.publish_selection(Some(&PageSelection { page: 1, rects: vec![[10.0, 20.0, 60.0, 40.0]] })).expect("Bo's selection publishes");
+
+    let app_hub = Arc::clone(&hub);
+    let mut h = harness(move |app| {
+        let ada = PdfSession::join(app_hub, document, "Ada", Access::Edit, Join::New).expect("Ada joins");
+        app.views[0].attach_room(RoomPump::new(Box::new(ada)));
+    });
+
+    let list = h.get_by_role_and_label(Role::List, "Participants");
+    assert_eq!(list.query_all_by_role(Role::ListItem).count(), 2, "Ada and Bo");
+    h.get_by_role_and_label(Role::ListItem, "Ada");
+    h.get_by_role_and_label(Role::ListItem, "Bo");
+    h.get_by_role_and_label(Role::Status, "Live");
+    h.get_by_label("Page 2");
+    assert_eq!(h.state().views[0].presence.peers()[0].selection.as_ref().map(|selection| selection.page), Some(1));
+
+    // The app announced its first page, so the other client's room knows where Ada is.
+    assert_eq!(bo.room().expect("Bo's room reads").peers[0].page, Some(0), "the app announced its page");
+
+    // A page turn announces the new page once and the peer's room follows.
+    h.state_mut().views[0].view.current = 1;
+    h.run_steps(2);
+    assert_eq!(bo.room().expect("Bo's room reads").peers[0].page, Some(1), "the page turn reached the peer");
 }
 
 #[test]
