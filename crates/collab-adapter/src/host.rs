@@ -1,0 +1,600 @@
+//! The hosts that drive a room: the desktop's socket and the browser's page bridge.
+//!
+//! Increment 1.21 gave the daemon a room loop whose transport is [`RoomLink`]. This module is the
+//! transport side on both shells of the app: a desktop host serves a loopback socket, a browser
+//! host is fed by the page it is embedded in (the same queue shape as `craft-web-host`'s
+//! `postMessage`/`CustomEvent` bridge). Both turn frames into [`Inbound`] and answers back, so
+//! join, commit and publication run one loop and one order whichever host carries them.
+//!
+//! The seam has two halves:
+//!
+//! - [`HostTransport`] is what a host supplies: the frames it has now ([`poll`](HostTransport::poll)),
+//!   a way to write one back ([`send`](HostTransport::send)), and the peers it still has
+//!   ([`peers`](HostTransport::peers)). The frames are [`PeerMessage`] and [`RoomMessage`] as
+//!   JSON, so a socket frame and a page message are the same bytes.
+//! - [`HostLink`] is the [`RoomLink`] the room loop sees. It answers the peer that sent the
+//!   message, and when the room accepts a submission it also sends [`RoomMessage::Applied`] to
+//!   every other peer, so a participant that did not submit still sees the change and the version
+//!   it produced. A peer that has left is skipped: its disconnect is not the room's failure.
+//!
+//! [`SocketHost`] is the desktop transport (nonblocking loopback TCP, a length-prefixed frame per
+//! message, write buffers so a slow peer never blocks the loop). [`BridgeHost`] is the browser
+//! transport (two queues per peer) and builds on every target, so the headless tests drive it
+//! exactly as the page does. [`HostDriver`] owns the loop and the link and is what a host calls
+//! once per frame: it serves the transport and then lets the host's clock tick the forced-commit
+//! policy, so neither shell owns a timer of its own.
+
+use std::collections::BTreeMap;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::apply::{Access, AdapterError};
+use crate::change::PdfChange;
+use crate::commit::{Cabinet, SaveAnswer};
+use crate::room::{CommitPolicy, Inbound, JoinAnswer, Outbound, RoomLink, RoomLoop};
+use crate::store::Replayed;
+
+/// The largest message a host accepts from a peer, in bytes. A join's base is a whole document,
+/// so this is far above a change's own page bound.
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// A connected participant.
+pub type PeerId = u64;
+
+/// One frame a transport delivered: who sent it and its JSON body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostFrame {
+    pub peer: PeerId,
+    pub body: Vec<u8>,
+}
+
+/// What a host supplies to the room loop: the frames it has now, a write, and its peers.
+///
+/// [`send`](Self::send) returning `Ok` for a peer that has gone is deliberate: a participant
+/// leaving is the room's normal life, and the link drops the answer rather than the loop.
+pub trait HostTransport {
+    /// The next frame, or `None` when nothing arrived since the last call.
+    fn poll(&mut self) -> Result<Option<HostFrame>, AdapterError>;
+
+    /// Write one answer to `peer`; a peer that has gone is not an error.
+    fn send(&mut self, peer: PeerId, body: &[u8]) -> Result<(), AdapterError>;
+
+    /// The peers still connected.
+    fn peers(&self) -> Vec<PeerId>;
+}
+
+/// The role a peer submits with, as the wire names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessWire {
+    View,
+    Comment,
+    Edit,
+}
+
+impl From<Access> for AccessWire {
+    fn from(access: Access) -> Self {
+        match access {
+            Access::View => Self::View,
+            Access::Comment => Self::Comment,
+            Access::Edit => Self::Edit,
+        }
+    }
+}
+
+impl From<AccessWire> for Access {
+    fn from(access: AccessWire) -> Self {
+        match access {
+            AccessWire::View => Self::View,
+            AccessWire::Comment => Self::Comment,
+            AccessWire::Edit => Self::Edit,
+        }
+    }
+}
+
+/// What a peer sends the host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PeerMessage {
+    /// Apply the committed base and the journal tail after it.
+    Join,
+    /// One accepted-by-the-client change, with the role the session was admitted with.
+    Submit { actor: String, access: AccessWire, change: Value },
+    /// Commit now, whether or not the forced-commit policy is due.
+    Commit,
+    /// Publish what the queue holds, without a new commit.
+    Publish,
+    /// An operator's resolution of a conflict.
+    Resolve { etag: String, version: u64 },
+}
+
+impl PeerMessage {
+    /// The loop's message, with the change the answer broadcasts when the room accepts it.
+    fn into_inbound(self, ms: u64) -> Result<(Inbound, Option<PdfChange>), AdapterError> {
+        Ok(match self {
+            Self::Join => (Inbound::Join, None),
+            Self::Submit { actor, access, change } => {
+                let typed = PdfChange::from_value(&change)?;
+                (Inbound::Submit { actor, access: access.into(), change: Box::new(typed.clone()), ms }, Some(typed))
+            }
+            Self::Commit => (Inbound::Commit, None),
+            Self::Publish => (Inbound::Publish, None),
+            Self::Resolve { etag, version } => (Inbound::Resolve { etag, version }, None),
+        })
+    }
+}
+
+/// One change the join's tail carries, as the wire sends it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TailChange {
+    pub version: u64,
+    pub actor: String,
+    #[serde(default)]
+    pub ms: u64,
+    pub change: Value,
+}
+
+/// What a publication answered, in the three shapes the interface shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Publication {
+    Committed { version: u64, etag: String },
+    Refused { kind: String, message: String },
+    Idle,
+}
+
+/// What the host sends a peer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RoomMessage {
+    /// The committed base and the journal tail after it, so the peer applies what the room has.
+    Joined { version: u64, epoch: u64, base: String, tail: Vec<TailChange> },
+    /// The change was accepted; `published` is what a forced commit caused.
+    Accepted { version: u64, published: Option<Publication> },
+    /// Somebody else's accepted change, in the room's order.
+    Applied { version: u64, change: Value },
+    /// A commit or a publication retry.
+    Published { answer: Publication },
+    /// The operator's resolution was recorded.
+    Resolved,
+    /// The room refused the message; the peer stays connected.
+    Refused { kind: String, message: String },
+}
+
+/// The refusal's short kind, for a peer that reacts to it without parsing the message.
+fn refusal_kind(error: &AdapterError) -> &'static str {
+    match error {
+        AdapterError::Forbidden => "forbidden",
+        AdapterError::Conflict(_) => "conflict",
+        AdapterError::Unsupported(_) => "unsupported",
+        AdapterError::Missing(_) | AdapterError::Type(_) | AdapterError::Invalid(_) | AdapterError::OverBound { .. } => "invalid",
+        AdapterError::Refused(_) => "refused",
+        AdapterError::Open(_) | AdapterError::Encrypted => "unavailable",
+        AdapterError::Live(_) => "live",
+    }
+}
+
+fn refusal(error: &AdapterError) -> RoomMessage {
+    RoomMessage::Refused { kind: refusal_kind(error).to_owned(), message: error.to_string() }
+}
+
+fn publication(answer: &SaveAnswer) -> Publication {
+    match answer {
+        SaveAnswer::Committed(committed) => Publication::Committed { version: committed.version, etag: committed.etag.clone() },
+        SaveAnswer::Refused(error) => Publication::Refused { kind: refusal_kind(error).to_owned(), message: error.to_string() },
+        SaveAnswer::Idle => Publication::Idle,
+    }
+}
+
+fn joined(answer: &JoinAnswer) -> RoomMessage {
+    let tail = answer
+        .tail
+        .iter()
+        .map(|record: &Replayed| TailChange { version: record.version, actor: record.actor.clone(), ms: record.ms, change: record.change.to_value() })
+        .collect();
+    RoomMessage::Joined { version: answer.version, epoch: answer.epoch, base: base64::engine::general_purpose::STANDARD.encode(&answer.base), tail }
+}
+
+/// The [`RoomLink`] a host hands the room loop: frames in, answers and accepted changes out.
+pub struct HostLink<H: HostTransport> {
+    host: H,
+    /// The acceptance time the host's clock gives a submission; see [`HostLink::set_now`].
+    now_ms: u64,
+    /// The peer whose message is being answered, and the change a submission carries.
+    answering: Option<(PeerId, Option<PdfChange>)>,
+}
+
+impl<H: HostTransport> HostLink<H> {
+    pub fn new(host: H) -> Self {
+        Self { host, now_ms: 0, answering: None }
+    }
+
+    /// The host's clock for the submission in flight. A host driver sets it before serving, so
+    /// the forced-commit policy measures the same time the tick will.
+    pub fn set_now(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    /// The transport behind the link, for the host's own state (metrics, a socket's address).
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+
+    /// The transport behind the link, mutably, for a host that attaches a peer between reads.
+    pub fn host_mut(&mut self) -> &mut H {
+        &mut self.host
+    }
+
+    fn deliver(&mut self, peer: PeerId, message: &RoomMessage) -> Result<(), AdapterError> {
+        let body = serde_json::to_vec(message).map_err(|error| AdapterError::Invalid(format!("the answer cannot be written: {error}")))?;
+        self.host.send(peer, &body)
+    }
+}
+
+impl<H: HostTransport> RoomLink for HostLink<H> {
+    fn next(&mut self) -> Result<Option<Inbound>, AdapterError> {
+        let Some(frame) = self.host.poll()? else { return Ok(None) };
+        let message: PeerMessage = serde_json::from_slice(&frame.body)
+            .map_err(|error| AdapterError::Invalid(format!("the peer sent a frame the room cannot read: {error}")))?;
+        let (inbound, change) = message.into_inbound(self.now_ms)?;
+        self.answering = Some((frame.peer, change));
+        Ok(Some(inbound))
+    }
+
+    fn send(&mut self, outbound: Outbound) -> Result<(), AdapterError> {
+        let Some((peer, change)) = self.answering.take() else {
+            return Err(AdapterError::Invalid("the room answered a message no link delivered".to_owned()));
+        };
+        match outbound {
+            Outbound::Joined(answer) => self.deliver(peer, &joined(&answer)),
+            Outbound::Accepted { version, published } => {
+                if let Some(change) = change {
+                    let applied = RoomMessage::Applied { version, change: change.to_value() };
+                    for other in self.host.peers() {
+                        if other == peer {
+                            continue;
+                        }
+                        // A peer that left between the poll and the broadcast is skipped; the
+                        // room keeps serving the ones that stayed.
+                        let _ = self.deliver(other, &applied);
+                    }
+                }
+                self.deliver(peer, &RoomMessage::Accepted { version, published: published.map(|answer| publication(&answer)) })
+            }
+            Outbound::Published(answer) => self.deliver(peer, &RoomMessage::Published { answer: publication(&answer) }),
+            Outbound::Resolved => self.deliver(peer, &RoomMessage::Resolved),
+            Outbound::Refused(error) => self.deliver(peer, &refusal(&error)),
+        }
+    }
+}
+
+/// What one host pump did.
+#[derive(Debug)]
+pub struct Served {
+    /// Messages the link delivered to the loop.
+    pub handled: usize,
+    /// The publication a forced commit caused on this tick, when the policy was due.
+    pub committed: Option<SaveAnswer>,
+}
+
+/// The room, its link and the host's clock in one object: a host calls [`pump`](Self::pump) once
+/// per frame with its own milliseconds, and the forced-commit policy ticks on that clock.
+pub struct HostDriver<C: Cabinet, H: HostTransport> {
+    room: RoomLoop<C>,
+    link: HostLink<H>,
+}
+
+impl<C: Cabinet, H: HostTransport> HostDriver<C, H> {
+    pub fn new(room: RoomLoop<C>, host: H) -> Self {
+        Self { room, link: HostLink::new(host) }
+    }
+
+    /// The forced-commit policy this host chose (the room's default until called).
+    pub fn set_policy(&mut self, policy: CommitPolicy) {
+        self.room.set_policy(policy);
+    }
+
+    pub fn room(&self) -> &RoomLoop<C> {
+        &self.room
+    }
+
+    pub fn room_mut(&mut self) -> &mut RoomLoop<C> {
+        &mut self.room
+    }
+
+    pub fn transport(&self) -> &H {
+        self.link.host()
+    }
+
+    pub fn transport_mut(&mut self) -> &mut H {
+        self.link.host_mut()
+    }
+
+    /// Serve every message the transport has now, then let the host's clock tick the room. The
+    /// join, its commit and the publication it queued all run inside the one loop; a message a
+    /// peer sent while the timer ran is served on the next pump.
+    pub fn pump(&mut self, now_ms: u64) -> Result<Served, AdapterError> {
+        self.link.set_now(now_ms);
+        let handled = self.room.serve(&mut self.link)?;
+        let committed = self.room.tick(now_ms);
+        Ok(Served { handled, committed })
+    }
+}
+
+/// The browser host: one queue pair per peer, filled by the page's bridge and drained once a
+/// frame. It builds on every target, so a headless test drives exactly the path the page does.
+pub struct BridgeHost {
+    inbox: Receiver<HostFrame>,
+    from_peers: Sender<HostFrame>,
+    peers: BTreeMap<PeerId, Sender<Vec<u8>>>,
+    next: PeerId,
+}
+
+impl Default for BridgeHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BridgeHost {
+    pub fn new() -> Self {
+        let (from_peers, inbox) = std::sync::mpsc::channel();
+        Self { inbox, from_peers, peers: BTreeMap::new(), next: 1 }
+    }
+
+    /// The host's end of one participant's bridge: the page attaches a peer when it connects.
+    pub fn attach(&mut self) -> BridgePeer {
+        let (to_peer, from_host) = std::sync::mpsc::channel();
+        let id = self.next;
+        self.next = self.next.saturating_add(1);
+        self.peers.insert(id, to_peer);
+        BridgePeer { id, to_host: self.from_peers.clone(), from_host }
+    }
+}
+
+impl HostTransport for BridgeHost {
+    fn poll(&mut self) -> Result<Option<HostFrame>, AdapterError> {
+        match self.inbox.try_recv() {
+            Ok(frame) => Ok(Some(frame)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(AdapterError::Live("the page bridge closed".to_owned())),
+        }
+    }
+
+    fn send(&mut self, peer: PeerId, body: &[u8]) -> Result<(), AdapterError> {
+        let gone = self.peers.get(&peer).is_some_and(|sender| sender.send(body.to_vec()).is_err());
+        if gone {
+            self.peers.remove(&peer);
+        }
+        Ok(())
+    }
+
+    fn peers(&self) -> Vec<PeerId> {
+        self.peers.keys().copied().collect()
+    }
+}
+
+/// The participant's end of the browser bridge: the shell writes the page's frames and reads the
+/// room's answers. The methods are the wire, so a shell that has a `pdfcraft:session` message
+/// forwards it without naming a change type.
+pub struct BridgePeer {
+    id: PeerId,
+    to_host: Sender<HostFrame>,
+    from_host: Receiver<Vec<u8>>,
+}
+
+impl BridgePeer {
+    pub fn id(&self) -> PeerId {
+        self.id
+    }
+
+    /// Apply the committed base and the journal tail after it.
+    pub fn join(&self) -> Result<(), AdapterError> {
+        self.send(&PeerMessage::Join)
+    }
+
+    /// Submit one accepted-by-the-client change with the role the session was admitted with.
+    pub fn submit(&self, actor: &str, access: Access, change: &PdfChange) -> Result<(), AdapterError> {
+        self.send(&PeerMessage::Submit { actor: actor.to_owned(), access: access.into(), change: change.to_value() })
+    }
+
+    /// Commit now.
+    pub fn commit(&self) -> Result<(), AdapterError> {
+        self.send(&PeerMessage::Commit)
+    }
+
+    /// Publish what the queue holds, without a new commit.
+    pub fn publish(&self) -> Result<(), AdapterError> {
+        self.send(&PeerMessage::Publish)
+    }
+
+    /// Record an operator's resolution of a conflict.
+    pub fn resolve(&self, etag: &str, version: u64) -> Result<(), AdapterError> {
+        self.send(&PeerMessage::Resolve { etag: etag.to_owned(), version })
+    }
+
+    /// The next answer, waiting at most `timeout`.
+    pub fn receive(&self, timeout: Duration) -> Option<RoomMessage> {
+        let body = self.from_host.recv_timeout(timeout).ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    /// Every answer already waiting, oldest first.
+    pub fn drain(&self) -> Vec<RoomMessage> {
+        let mut answers = Vec::new();
+        while let Ok(body) = self.from_host.try_recv() {
+            if let Ok(answer) = serde_json::from_slice(&body) {
+                answers.push(answer);
+            }
+        }
+        answers
+    }
+
+    fn send(&self, message: &PeerMessage) -> Result<(), AdapterError> {
+        let body = serde_json::to_vec(message).map_err(|error| AdapterError::Invalid(format!("the message cannot be written: {error}")))?;
+        self.to_host.send(HostFrame { peer: self.id, body }).map_err(|_| AdapterError::Live("the page bridge closed".to_owned()))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use socket::SocketHost;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod socket {
+    //! The desktop host: a nonblocking loopback socket, one length-prefixed JSON frame per message.
+
+    use std::collections::{BTreeMap, VecDeque};
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+
+    use super::{HostFrame, HostTransport, MAX_FRAME_BYTES, PeerId};
+    use crate::apply::AdapterError;
+
+    /// How much one read takes before the next poll; large enough for a small frame, the loop
+    /// repeats while the socket has more.
+    const READ_CHUNK: usize = 64 * 1024;
+
+    struct Connection {
+        stream: TcpStream,
+        read: Vec<u8>,
+        write: Vec<u8>,
+        open: bool,
+    }
+
+    /// The desktop side of the room: peers dial a loopback socket and speak the same JSON frames
+    /// the page bridge carries. Nothing here blocks the room loop: a partial read waits for the
+    /// next poll, and a write that the socket cannot take yet stays in the peer's buffer.
+    pub struct SocketHost {
+        listener: TcpListener,
+        connections: BTreeMap<PeerId, Connection>,
+        ready: VecDeque<HostFrame>,
+        next: PeerId,
+    }
+
+    impl SocketHost {
+        /// Listen on `addr`; `127.0.0.1:0` picks a free loopback port (the desktop shell reports
+        /// the chosen address to the session it invites).
+        pub fn listen(addr: SocketAddr) -> Result<Self, AdapterError> {
+            let listener =
+                TcpListener::bind(addr).map_err(|error| AdapterError::Live(format!("the room's socket could not bind {addr}: {error}")))?;
+            listener.set_nonblocking(true).map_err(|error| AdapterError::Live(format!("the room's socket is not nonblocking: {error}")))?;
+            Ok(Self { listener, connections: BTreeMap::new(), ready: VecDeque::new(), next: 1 })
+        }
+
+        /// The address peers dial.
+        pub fn local_addr(&self) -> Result<SocketAddr, AdapterError> {
+            self.listener.local_addr().map_err(|error| AdapterError::Live(format!("the room's socket has no address: {error}")))
+        }
+
+        fn accept(&mut self) -> Result<(), AdapterError> {
+            loop {
+                match self.listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(true).map_err(|error| AdapterError::Live(format!("the peer's socket is not nonblocking: {error}")))?;
+                        let id = self.next;
+                        self.next = self.next.saturating_add(1);
+                        self.connections.insert(id, Connection { stream, read: Vec::new(), write: Vec::new(), open: true });
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+                    Err(error) => return Err(AdapterError::Live(format!("the room's socket could not accept: {error}"))),
+                }
+            }
+        }
+
+        fn exchange(&mut self) {
+            for connection in self.connections.values_mut() {
+                flush(connection);
+                fill(connection);
+            }
+            self.connections.retain(|_, connection| connection.open);
+            let mut frames = Vec::new();
+            for (id, connection) in self.connections.iter_mut() {
+                while let Some(body) = take_frame(connection) {
+                    frames.push(HostFrame { peer: *id, body });
+                }
+            }
+            self.ready.extend(frames);
+        }
+    }
+
+    fn flush(connection: &mut Connection) {
+        while !connection.write.is_empty() && connection.open {
+            match connection.stream.write(&connection.write) {
+                Ok(0) => connection.open = false,
+                Ok(written) => {
+                    connection.write.drain(..written);
+                }
+                // A nonblocking socket that cannot take the rest yet keeps the buffer; the next
+                // poll flushes it.
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => break,
+                Err(_) => connection.open = false,
+            }
+        }
+    }
+
+    fn fill(connection: &mut Connection) {
+        let mut chunk = [0u8; READ_CHUNK];
+        while connection.open && connection.read.len() <= MAX_FRAME_BYTES + 4 {
+            match connection.stream.read(&mut chunk) {
+                Ok(0) => connection.open = false,
+                Ok(read) => connection.read.extend_from_slice(&chunk[..read]),
+                // A nonblocking socket says "not now" rather than failing.
+                Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => break,
+                Err(_) => connection.open = false,
+            }
+        }
+        if connection.read.len() > MAX_FRAME_BYTES + 4 {
+            // A frame bigger than the bound is not a message the room reads; the peer is dropped
+            // rather than buffered without limit.
+            connection.open = false;
+        }
+    }
+
+    fn take_frame(connection: &mut Connection) -> Option<Vec<u8>> {
+        if connection.read.len() < 4 {
+            return None;
+        }
+        let len = u32::from_be_bytes([connection.read[0], connection.read[1], connection.read[2], connection.read[3]]) as usize;
+        if len > MAX_FRAME_BYTES {
+            connection.open = false;
+            connection.read.clear();
+            return None;
+        }
+        if connection.read.len() < 4 + len {
+            return None;
+        }
+        connection.read.drain(..4);
+        let body: Vec<u8> = connection.read.drain(..len).collect();
+        Some(body)
+    }
+
+    impl HostTransport for SocketHost {
+        fn poll(&mut self) -> Result<Option<HostFrame>, AdapterError> {
+            if let Some(frame) = self.ready.pop_front() {
+                return Ok(Some(frame));
+            }
+            self.accept()?;
+            self.exchange();
+            Ok(self.ready.pop_front())
+        }
+
+        fn send(&mut self, peer: PeerId, body: &[u8]) -> Result<(), AdapterError> {
+            let Some(connection) = self.connections.get_mut(&peer) else { return Ok(()) };
+            if !connection.open || body.len() > MAX_FRAME_BYTES {
+                return Ok(());
+            }
+            connection.write.extend_from_slice(&u32::try_from(body.len()).unwrap_or(u32::MAX).to_be_bytes());
+            connection.write.extend_from_slice(body);
+            flush(connection);
+            Ok(())
+        }
+
+        fn peers(&self) -> Vec<PeerId> {
+            self.connections.keys().copied().collect()
+        }
+    }
+}

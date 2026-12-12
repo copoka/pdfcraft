@@ -45,6 +45,11 @@
 //!   replica applied and journaled before the acknowledgement, the forced-commit policy and the
 //!   publication out (increment 1.21). The seam is [`RoomLink`](room::RoomLink), so a socket, a
 //!   host bridge and a test drive the same loop.
+//! - [`host`] — the two hosts that implement that seam (increment 1.22): a desktop loopback
+//!   socket ([`SocketHost`](host::SocketHost)) and the browser's page bridge
+//!   ([`BridgeHost`](host::BridgeHost)), both behind one [`HostTransport`](host::HostTransport);
+//!   [`HostLink`](host::HostLink) answers the peer that wrote and broadcasts an accepted change to
+//!   the others, and [`HostDriver`](host::HostDriver) serves and ticks on the host's clock.
 //!
 //! Two properties are the whole `Texts` surface here (adapters.md §3): a comment body
 //! (`annotation.set_contents`) and a form-field value (`field.set_value`). Both are edited through
@@ -59,6 +64,7 @@ pub mod apply;
 pub mod change;
 pub mod commit;
 pub mod control;
+pub mod host;
 pub mod hub;
 pub mod presence;
 pub mod replica;
@@ -73,6 +79,12 @@ pub use apply::{Access, AdapterError, Applied, PdfAdapter};
 pub use change::{ChangeClass, Mark, PdfChange, StyleOverride};
 pub use commit::{Cabinet, CabinetError, CabinetLink, CommitRequest, Committed, RoomBase, SaveAnswer, SessionSave, sha256};
 pub use control::{Control, Pending};
+#[cfg(not(target_arch = "wasm32"))]
+pub use host::SocketHost;
+pub use host::{
+    AccessWire, BridgeHost, BridgePeer, HostDriver, HostFrame, HostLink, HostTransport, MAX_FRAME_BYTES, PeerId, PeerMessage, Publication,
+    RoomMessage, Served, TailChange,
+};
 pub use hub::{DocSchema, HubAdapter, MERGE_KIND, PAGE_TREE_SCOPE, PdfSession, TextEdit};
 pub use presence::{PAGE_KIND, PageSelection, Room, RoomPeer};
 pub use replica::{PdfReplica, Replica, Submitted};

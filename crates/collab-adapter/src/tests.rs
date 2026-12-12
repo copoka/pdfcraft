@@ -2376,3 +2376,179 @@ fn the_room_loop_serves_a_scripted_link_in_order() {
     assert!(matches!(link.sent.get(2), Some(Outbound::Refused(AdapterError::Forbidden))), "the viewer is told, and the loop keeps going");
     assert!(matches!(link.sent.get(3), Some(Outbound::Published(SaveAnswer::Idle))), "a clean room publishes nothing");
 }
+
+// ── increment 1.22: the desktop socket and the browser bridge drive one loop ─
+
+use std::time::Duration;
+
+use crate::host::{BridgeHost, HostDriver, RoomMessage};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::host::{HostTransport, PeerMessage};
+
+#[test]
+fn the_page_bridge_joins_submits_and_broadcasts_one_loop() {
+    let dir = scratch_dir("host-bridge");
+    let cabinet = FakeCabinet::default();
+    let room = RoomLoop::open(cabinet.clone(), "file-1", &dir, Some(room_seed())).expect("the room opens");
+    let mut host = BridgeHost::new();
+    let ada = host.attach();
+    let bo = host.attach();
+    let mut driver = HostDriver::new(room, host);
+
+    // A join is answered with the committed base and the tail after it; the base is a PDF.
+    ada.join().expect("ada's join is written");
+    assert_eq!(driver.pump(1_000).expect("the join is served").handled, 1);
+    let Some(RoomMessage::Joined { version, base, tail, .. }) = ada.receive(Duration::from_millis(10)) else {
+        panic!("the first answer is the join");
+    };
+    assert_eq!((version, tail.len()), (0, 0), "a seeded room has a base and no tail");
+    assert!(base.starts_with("JVBERi0"), "the base is the document, base64");
+
+    bo.join().expect("bo's join is written");
+    assert!(bo.receive(Duration::ZERO).is_none(), "bo is answered by the pump, not before");
+    driver.pump(1_001).expect("bo's join is served");
+    assert!(matches!(bo.receive(Duration::from_millis(10)), Some(RoomMessage::Joined { version: 0, .. })));
+
+    // Ada's accepted change reaches Bo as the change and the version it produced, not only as
+    // an acknowledgement to Ada.
+    let submitted = note("hello", "first", "ada");
+    ada.submit("ada", Access::Edit, &submitted).expect("the submission is written");
+    driver.pump(2_000).expect("the submission is served");
+    assert!(ada.drain().iter().any(|answer| matches!(answer, RoomMessage::Accepted { version: 1, published: None })));
+    let Some(RoomMessage::Applied { version, change }) = bo.receive(Duration::from_millis(10)) else {
+        panic!("bo hears the accepted change");
+    };
+    assert_eq!(version, 1);
+    assert_eq!(PdfChange::from_value(&change).expect("the broadcast change reads").to_value(), submitted.to_value());
+
+    // A viewer is refused and stays connected; the room does not change.
+    bo.submit("bo", Access::View, &note("denied", "second", "bo")).expect("bo's submission is written");
+    driver.pump(3_000).expect("the refused submission is served");
+    assert!(matches!(bo.receive(Duration::from_millis(10)), Some(RoomMessage::Refused { kind, .. }) if kind == "forbidden"));
+
+    // The commit runs inside the same loop and publishes the room's own bytes.
+    ada.commit().expect("the commit is written");
+    driver.pump(4_000).expect("the commit is served");
+    let Some(RoomMessage::Published { answer }) = ada.receive(Duration::from_millis(10)) else {
+        panic!("the commit is answered");
+    };
+    assert!(matches!(answer, crate::host::Publication::Committed { version: 1, .. }));
+    assert_eq!(cabinet.accepted().len(), 1, "the cabinet took the room's base");
+}
+
+#[test]
+fn the_hosts_clock_forces_the_rooms_commit_and_nothing_before() {
+    let dir = scratch_dir("host-clock");
+    let cabinet = FakeCabinet::default();
+    let room = RoomLoop::open(cabinet.clone(), "file-1", &dir, Some(room_seed())).expect("the room opens");
+    let mut host = BridgeHost::new();
+    let ada = host.attach();
+    let mut driver = HostDriver::new(room, host);
+    driver.set_policy(CommitPolicy { idle_ms: 1_000, ..CommitPolicy::default() });
+
+    ada.join().expect("the join is written");
+    driver.pump(5_000).expect("the join is served");
+    ada.submit("ada", Access::Edit, &note("hello", "first", "ada")).expect("the submission is written");
+    driver.pump(5_000).expect("the submission is served");
+    assert!(driver.pump(5_999).expect("the tick runs").committed.is_none(), "inside the idle window nothing is committed");
+    let served = driver.pump(6_000).expect("the tick runs");
+    assert!(matches!(served.committed, Some(SaveAnswer::Committed(_))), "the idle threshold commits");
+    assert_eq!(cabinet.accepted().len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_desktop_socket_serves_two_peers_and_their_broadcast() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+
+    /// One dialled peer: the length-prefixed frame the socket host speaks, read without blocking.
+    struct Client {
+        stream: TcpStream,
+        buffer: Vec<u8>,
+    }
+
+    impl Client {
+        fn connect(addr: SocketAddr) -> Self {
+            let stream = TcpStream::connect(addr).expect("the peer dials the room");
+            stream.set_nonblocking(true).expect("the peer reads without blocking");
+            Self { stream, buffer: Vec::new() }
+        }
+
+        fn write(&mut self, message: &PeerMessage) {
+            let body = serde_json::to_vec(message).expect("the message writes");
+            let mut frame = Vec::with_capacity(4 + body.len());
+            frame.extend_from_slice(&u32::try_from(body.len()).expect("the frame fits").to_be_bytes());
+            frame.extend_from_slice(&body);
+            self.stream.write_all(&frame).expect("the frame is dialled");
+        }
+
+        fn next(&mut self) -> Option<RoomMessage> {
+            let mut chunk = [0u8; 8 * 1024];
+            loop {
+                match self.stream.read(&mut chunk) {
+                    Ok(0) => return None,
+                    Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
+                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => break,
+                    Err(_) => return None,
+                }
+            }
+            if self.buffer.len() < 4 {
+                return None;
+            }
+            let len = u32::from_be_bytes([self.buffer[0], self.buffer[1], self.buffer[2], self.buffer[3]]) as usize;
+            if self.buffer.len() < 4 + len {
+                return None;
+            }
+            let body: Vec<u8> = self.buffer[4..4 + len].to_vec();
+            self.buffer.drain(..4 + len);
+            serde_json::from_slice(&body).ok()
+        }
+    }
+
+    /// Let the nonblocking host exchange what the peers wrote, then let the peers read it.
+    fn settle(driver: &mut HostDriver<FakeCabinet, crate::host::SocketHost>, now: u64) {
+        for _ in 0..40 {
+            driver.pump(now).expect("the socket pump runs");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    let dir = scratch_dir("host-socket");
+    let cabinet = FakeCabinet::default();
+    let room = RoomLoop::open(cabinet.clone(), "file-1", &dir, Some(room_seed())).expect("the room opens");
+    let host = crate::host::SocketHost::listen("127.0.0.1:0".parse().expect("the loopback address parses")).expect("the room listens");
+    let addr = host.local_addr().expect("the room has an address");
+    let mut driver = HostDriver::new(room, host);
+    let mut ada = Client::connect(addr);
+    let mut bo = Client::connect(addr);
+
+    ada.write(&PeerMessage::Join);
+    bo.write(&PeerMessage::Join);
+    settle(&mut driver, 1_000);
+    assert!(matches!(ada.next(), Some(RoomMessage::Joined { version: 0, .. })), "ada joins over the socket");
+    assert!(matches!(bo.next(), Some(RoomMessage::Joined { version: 0, .. })), "bo joins over the socket");
+
+    ada.write(&PeerMessage::Submit {
+        actor: "ada".to_owned(),
+        access: crate::host::AccessWire::Edit,
+        change: note("hello", "first", "ada").to_value(),
+    });
+    settle(&mut driver, 2_000);
+    assert!(matches!(ada.next(), Some(RoomMessage::Accepted { version: 1, published: None })), "ada is acknowledged");
+    assert!(matches!(bo.next(), Some(RoomMessage::Applied { version: 1, .. })), "bo hears the same change");
+
+    bo.write(&PeerMessage::Submit {
+        actor: "bo".to_owned(),
+        access: crate::host::AccessWire::View,
+        change: note("denied", "second", "bo").to_value(),
+    });
+    settle(&mut driver, 3_000);
+    assert!(matches!(bo.next(), Some(RoomMessage::Refused { kind, .. }) if kind == "forbidden"), "the socket carries the refusal");
+
+    ada.write(&PeerMessage::Commit);
+    settle(&mut driver, 4_000);
+    assert!(matches!(ada.next(), Some(RoomMessage::Published { answer: crate::host::Publication::Committed { version: 1, .. } })));
+    assert_eq!(cabinet.accepted().len(), 1, "the socket loop published the room's base");
+    assert_eq!(driver.transport().peers().len(), 2, "both peers are still connected");
+}
