@@ -1,0 +1,99 @@
+//! The window's edit path through a live room: a local edit is submitted before the document
+//! changes and reaches the other replica, a remote edit reaches the window, and a single-user
+//! document keeps the ordinary path.
+
+use std::sync::Arc;
+
+use craft_live::{DocumentId, Join, MockHub};
+use egui_kittest::Harness;
+use pdfcraft_collab_adapter::{Access, PdfAdapter, PdfReplica, PdfSession, Replica};
+use pdfcraft_engine::{Edit, NewAnnotation, NoteIcon, Shape, Style};
+use pdfcraft_ui_egui::PdfCraftApp;
+
+fn note(contents: &str, author: &str) -> Edit {
+    let shape = Shape::Note { at: [40.0, 150.0], icon: NoteIcon::Comment };
+    Edit::AddAnnotation(NewAnnotation { page: 0, style: Style::default_for(&shape), shape, contents: contents.to_owned(), author: author.to_owned() })
+}
+
+/// An app whose one document is open and whose edit path joined the room as Ada.
+fn harness(hub: Arc<MockHub>, document: DocumentId) -> Harness<'static, PdfCraftApp> {
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = crate::support::test_app(crate::support::host());
+        let bytes = crate::support::fixtures::pdf_pages(1);
+        app.open_bytes(&egui::Context::default(), "room-edit.pdf", None, bytes.clone()).unwrap();
+        let session = PdfSession::join(hub, document, "Ada", Access::Edit, Join::New).expect("Ada joins");
+        let replica = PdfAdapter::open("ada.pdf", bytes).expect("Ada's replica opens");
+        app.views[0].attach_replica(Box::new(PdfReplica::new(session, replica).expect("Ada's replica joins the room")));
+        app
+    });
+    h.run_steps(2);
+    h
+}
+
+#[test]
+fn a_local_edit_goes_through_the_room_and_reaches_the_other_replica() {
+    let hub = Arc::new(MockHub::new());
+    let mut bo = PdfReplica::new(
+        PdfSession::join(Arc::clone(&hub), DocumentId::new("room-edit"), "Bo", Access::Edit, Join::New).expect("Bo joins"),
+        PdfAdapter::open("bo.pdf", crate::support::fixtures::pdf_pages(1)).expect("Bo's replica opens"),
+    )
+    .expect("Bo's replica joins the room");
+    let mut h = harness(Arc::clone(&hub), DocumentId::new("room-edit"));
+    let ctx = h.ctx.clone();
+
+    assert!(h.state_mut().apply_edit(&ctx, note("from Ada", "Ada")), "the room takes the window's edit");
+    let id = h.state().views[0].id;
+    let document = h.state().session.get(id).expect("the window's document");
+    assert_eq!(document.info.annotations.len(), 1, "the window shows the note it sent");
+    assert_eq!(document.info.annotations[0].contents.as_deref(), Some("from Ada"));
+
+    assert_eq!(bo.catch_up().expect("Bo catches up").len(), 1, "the entry reached the other replica");
+    let notes = &bo.view().annotations;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].contents.as_deref(), Some("from Ada"));
+    assert_eq!(notes[0].author.as_deref(), Some("Ada"));
+}
+
+#[test]
+fn a_remote_edit_reaches_the_window() {
+    let hub = Arc::new(MockHub::new());
+    let mut bo = PdfReplica::new(
+        PdfSession::join(Arc::clone(&hub), DocumentId::new("room-edit"), "Bo", Access::Edit, Join::New).expect("Bo joins"),
+        PdfAdapter::open("bo.pdf", crate::support::fixtures::pdf_pages(1)).expect("Bo's replica opens"),
+    )
+    .expect("Bo's replica joins the room");
+    bo.submit(&note("from Bo", "Bo")).expect("Bo's note reaches the relay");
+    let mut h = harness(Arc::clone(&hub), DocumentId::new("room-edit"));
+    let ctx = h.ctx.clone();
+
+    assert_eq!(h.state_mut().poll_room_edits(&ctx), 1, "the window applies the entry the relay accepted");
+    let id = h.state().views[0].id;
+    let document = h.state().session.get(id).expect("the window's document");
+    assert_eq!(document.info.annotations.len(), 1, "the window shows the remote note");
+    assert_eq!(document.info.annotations[0].contents.as_deref(), Some("from Bo"));
+    assert_eq!(document.info.annotations[0].author.as_deref(), Some("Bo"));
+}
+
+#[test]
+fn a_document_without_a_room_keeps_the_single_user_edit_path() {
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = crate::support::test_app(crate::support::host());
+        app.open_bytes(&egui::Context::default(), "single.pdf", None, crate::support::fixtures::pdf_pages(1)).unwrap();
+        app
+    });
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    let shape = Shape::Ink { strokes: vec![vec![[30.0, 30.0], [80.0, 80.0]]] };
+    let edit = Edit::AddAnnotation(NewAnnotation {
+        page: 0,
+        style: Style::default_for(&shape),
+        shape,
+        contents: "drawn".to_owned(),
+        author: "Ada".to_owned(),
+    });
+    assert!(h.state_mut().apply_edit(&ctx, edit), "a single-user document keeps the ordinary path");
+    let id = h.state().views[0].id;
+    assert_eq!(h.state().session.get(id).expect("the document").info.annotations.len(), 1);
+}

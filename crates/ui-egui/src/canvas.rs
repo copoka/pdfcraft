@@ -183,6 +183,13 @@ pub struct DocView {
     /// in the session: `PdfAdapter::save` is the base every participant applied, so the cabinet's
     /// copy is the room's, not this window's build. `None` keeps the window's build (increment 1.13).
     pub(crate) room_base: Option<Box<dyn pdfcraft_collab_adapter::RoomBase>>,
+    /// The room's edit path, when this document joined a session: every window edit is submitted
+    /// through the replica before it is applied, and its entries are applied to the window. `None`
+    /// keeps the single-user edit path unchanged (increment 1.15).
+    pub(crate) replica: Option<Box<dyn pdfcraft_collab_adapter::Replica>>,
+    /// Frames since the replica last read what the relay accepted; the in-process relay has no
+    /// push channel, so the app probes on a slower cadence than presence.
+    pub(crate) replica_ticks: u8,
     /// The last `409` the cabinet answered the session's Save, as the interface shows it: the room
     /// has edits the cabinet's copy does not carry, until the operator resolves the copy.
     pub(crate) save_conflict: Option<String>,
@@ -633,6 +640,19 @@ impl DocView {
         self.room_base.as_deref()
     }
 
+    /// Attach the room's edit path: every edit this view applies is submitted through the replica
+    /// first, and the edit the room accepted is what reaches the window. A document without one
+    /// keeps the single-user edit path, exactly as before.
+    pub fn attach_replica(&mut self, replica: Box<dyn pdfcraft_collab_adapter::Replica>) {
+        self.replica = Some(replica);
+        self.replica_ticks = 0;
+    }
+
+    /// The room's edit path, when this document joined a session.
+    pub fn replica(&self) -> Option<&dyn pdfcraft_collab_adapter::Replica> {
+        self.replica.as_deref()
+    }
+
     /// The cabinet's last `409` for this session's Save: the room is dirty and the cabinet holds
     /// another copy. `None` when the last Save was accepted or nothing was refused.
     pub fn save_conflict(&self) -> Option<&str> {
@@ -690,6 +710,8 @@ impl DocView {
             room: None,
             session_save: None,
             room_base: None,
+            replica: None,
+            replica_ticks: 0,
             save_conflict: None,
             save_ticks: 0,
             momentary: Momentary::new(NavigationOptions::default()),

@@ -303,17 +303,19 @@ impl PdfCraftApp {
         // The base is the room's replica when the app's edit path joined the session: it carries
         // the edits of every participant, which this window's build does not. A document without
         // one keeps the window's build, exactly as increment 1.13 left it.
-        let room = match self.views.get(index).and_then(|view| view.room_base.as_ref()) {
-            Some(base) => match base.base() {
-                Ok(bytes) => Some(Arc::new(bytes)),
-                Err(error) => {
-                    // A replica that cannot write its bytes is a refusal: the cabinet's copy must
-                    // be the room's, so Save never falls back to the window's build.
-                    self.notify_error(error);
-                    failed(self, ctx);
-                    return false;
-                }
-            },
+        let room = self.views.get(index).and_then(|view| match view.replica.as_ref() {
+            Some(replica) => Some(replica.base()),
+            None => view.room_base.as_ref().map(|base| base.base()),
+        });
+        let room = match room {
+            Some(Ok(bytes)) => Some(Arc::new(bytes)),
+            Some(Err(error)) => {
+                // A replica that cannot write its bytes is a refusal: the cabinet's copy must be
+                // the room's, so Save never falls back to the window's build.
+                self.notify_error(error);
+                failed(self, ctx);
+                return false;
+            }
             None => None,
         };
         let (name, bytes) = match room {

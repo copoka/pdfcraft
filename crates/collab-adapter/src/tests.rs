@@ -1366,3 +1366,38 @@ fn a_stale_room_base_is_the_sessions_409() {
     assert_eq!(save.conflict().map(str::to_owned), Some(refused.to_string()), "the conflict is shown");
     assert!(cabinet.accepted().is_empty(), "nothing was published");
 }
+
+#[test]
+fn a_window_edit_goes_through_the_room_and_reaches_the_other_replica() {
+    use pdfcraft_engine::{Edit, NewAnnotation, Shape, Style};
+
+    use crate::replica::{PdfReplica, Replica};
+
+    let hub = Arc::new(MockHub::new());
+    let ada_session = live_session(&hub, Access::Edit, "ada", Join::New);
+    let mut ada = PdfReplica::new(ada_session, open(1)).expect("Ada's replica joins the room");
+    let bo_session = live_session(&hub, Access::Edit, "bo", Join::New);
+    let mut bo = PdfReplica::new(bo_session, open(1)).expect("Bo's replica joins the room");
+
+    // The window's ordinary edit is what the room takes: the comment shape, its contents and the
+    // author, with the `/NM` the replica names.
+    let shape = Shape::Note { at: [40.0, 250.0], icon: NoteIcon::Comment };
+    let edit = Edit::AddAnnotation(NewAnnotation {
+        page: 0,
+        style: Style::default_for(&shape),
+        shape,
+        contents: "from the window".to_owned(),
+        author: "ada".to_owned(),
+    });
+    let submitted = ada.submit(&edit).expect("the room takes the window's edit");
+    assert!(matches!(submitted.window, Edit::AddAnnotationNamed(..)), "the window writes the room's name");
+    assert_eq!(submitted.entries.len(), 1, "one change, one entry");
+    assert_eq!(ada.view().annotations.len(), 1, "the author's replica changed");
+
+    // The other replica takes the entry the relay sequenced and shows the same comment.
+    assert_eq!(bo.catch_up().expect("the peer catches up").len(), 1);
+    let annotation = &bo.view().annotations[0];
+    assert_eq!(annotation.contents.as_deref(), Some("from the window"));
+    assert_eq!(annotation.author.as_deref(), Some("ada"));
+    assert_eq!(annotation.name, ada.view().annotations[0].name, "both replicas address the same `/NM`");
+}

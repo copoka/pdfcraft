@@ -404,7 +404,7 @@ fn insert_edit(name: &str, bytes: Vec<u8>, at: usize) -> Edit {
 }
 
 /// The engine's value for a field's whole-string value, as the branch maps it.
-fn field_value(kind: FormFieldKind, text: &str) -> FieldValue {
+pub(crate) fn field_value(kind: FormFieldKind, text: &str) -> FieldValue {
     match kind {
         FormFieldKind::Radio => FieldValue::Radio((!text.is_empty()).then(|| text.to_owned())),
         FormFieldKind::Combo | FormFieldKind::List => FieldValue::Choice(vec![text.to_owned()]),

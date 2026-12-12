@@ -30,6 +30,9 @@
 //!   [`CabinetLink`](commit::CabinetLink) that keeps the etag the cabinet has (increment 1.12),
 //!   and [`SessionSave`](commit::SessionSave), the Save the app calls: the commit lock and the
 //!   publication queue, with `from_copy` for a restart that read `CABINET` (increment 1.13).
+//! - [`replica`] — the app's edit path through the room: a window `Edit` becomes a change the
+//!   session submits, the session's replica applies it, and the window applies the edit the room
+//!   accepted; a remote entry comes back as the edit that shows it (increment 1.15).
 //!
 //! Two properties are the whole `Texts` surface here (adapters.md §3): a comment body
 //! (`annotation.set_contents`) and a form-field value (`field.set_value`). Both are edited through
@@ -45,6 +48,7 @@ pub mod change;
 pub mod commit;
 pub mod hub;
 pub mod presence;
+pub mod replica;
 pub mod schema;
 pub mod text;
 pub mod transport;
@@ -55,6 +59,7 @@ pub use change::{ChangeClass, Mark, PdfChange, StyleOverride};
 pub use commit::{Cabinet, CabinetError, CabinetLink, CommitRequest, Committed, RoomBase, SaveAnswer, SessionSave, sha256};
 pub use hub::{DocSchema, HubAdapter, MERGE_KIND, PAGE_TREE_SCOPE, PdfSession, TextEdit};
 pub use presence::{PAGE_KIND, PageSelection, Room, RoomPeer};
+pub use replica::{PdfReplica, Replica, Submitted};
 pub use schema::{Bound, Kind, PdfSchema, Property, Unit};
 pub use text::{TEXT_KIND, TextBody, TextTarget};
 pub use transport::{ROOM_INTERVAL, RoomFeed, RoomPump, Step};

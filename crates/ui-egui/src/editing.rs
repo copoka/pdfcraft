@@ -172,6 +172,20 @@ impl PdfCraftApp {
     /// [`Self::apply_edit`], returning why it failed (already shown to the user).
     fn try_apply_edit(&mut self, ctx: &egui::Context, edit: Edit) -> Result<(), pdfcraft_engine::EditError> {
         let Some((i, id)) = self.active_ids() else { return Err(pdfcraft_engine::EditError::NoDocument) };
+        // A document whose edits joined the room publishes the change first and applies the
+        // edit the room accepted: a comment carries the `/NM` the relay names, a text edit the
+        // value `Texts` resolved. An edit outside the projection is refused here, before the
+        // document changes. A document without a replica keeps the single-user path unchanged.
+        let submitted = self.views.get_mut(i).and_then(|view| view.replica.as_mut()).map(|replica| replica.submit(&edit));
+        let edit = match submitted {
+            Some(Ok(submitted)) => submitted.window,
+            Some(Err(error)) => {
+                self.notify_error(error.to_string());
+                return Err(pdfcraft_engine::EditError::Invalid(error.to_string()));
+            }
+            None => edit,
+        };
+        let in_room = self.views.get(i).is_some_and(|view| view.replica.is_some());
         // Taken whatever happens to this edit, so it never carries over to another.
         let across_pages = std::mem::take(&mut self.views[i].session.marks_across_pages).filter(|_| annotated_pages(&edit).is_some());
         let label = edit.label();
@@ -217,7 +231,8 @@ impl PdfCraftApp {
             }
             _ => Vec::new(),
         };
-        match self.session.apply(id, edit.clone()) {
+        let applied = if in_room { self.session.apply_remote(id, edit.clone()) } else { self.session.apply(id, edit.clone()) };
+        match applied {
             Ok(()) => {
                 let Some(doc) = self.session.get(id) else { return Ok(()) };
                 let info = &doc.info;
@@ -1840,5 +1855,53 @@ mod content_page_tests {
         assert_eq!(content_page(&moved), Some(3));
         assert_eq!(content_page(&Edit::RotatePages { pages: vec![0], degrees: 90 }), None);
         assert_eq!(content_page(&Edit::SetInfo { key: "Title".into(), value: "x".into() }), None);
+    }
+}
+
+impl PdfCraftApp {
+    /// Read what the room accepted for every document whose edits joined a session, and apply it
+    /// to the window. The in-process relay has no push channel, so the app probes; a transport
+    /// with a push would hand its entries to the same replica. Returns how many entries reached
+    /// their document.
+    pub fn poll_room_edits(&mut self, ctx: &egui::Context) -> usize {
+        let indexes: Vec<usize> = self.views.iter().enumerate().filter(|(_, view)| view.replica.is_some()).map(|(index, _)| index).collect();
+        indexes.into_iter().map(|index| self.poll_room_edits_at(ctx, index)).sum()
+    }
+
+    pub(crate) fn poll_room_edits_at(&mut self, ctx: &egui::Context, index: usize) -> usize {
+        let edits = match self.views.get_mut(index).and_then(|view| view.replica.as_mut()) {
+            Some(replica) => match replica.catch_up() {
+                Ok(edits) => edits,
+                Err(error) => {
+                    self.notify_error(error.to_string());
+                    return 0;
+                }
+            },
+            None => return 0,
+        };
+        let mut applied = 0;
+        for edit in edits {
+            if self.apply_remote_edit(ctx, index, edit) {
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    fn apply_remote_edit(&mut self, ctx: &egui::Context, index: usize, edit: Edit) -> bool {
+        let Some(id) = self.views.get(index).map(|view| view.id) else { return false };
+        match self.session.apply_remote(id, edit) {
+            Ok(()) => {
+                if let Some(doc) = self.session.get(id) {
+                    let view = &mut self.views[index];
+                    view.document_changed(ctx, &doc.info);
+                }
+                true
+            }
+            Err(error) => {
+                self.notify_error(error.to_string());
+                false
+            }
+        }
     }
 }

@@ -943,11 +943,22 @@ impl PdfCraftApp {
         let elapsed = ctx.input(|input| std::time::Duration::from_secs_f32(input.stable_dt));
         let mut shared = false;
         let mut publishing = false;
-        for view in &mut self.views {
+        let mut replica_due = Vec::new();
+        for (index, view) in self.views.iter_mut().enumerate() {
             let page = view.view.current;
             if view.session_save.as_ref().is_some_and(|save| save.pending()) {
                 // A base the cabinet did not take waits for the next probe: keep frames coming.
                 publishing = true;
+            }
+            if view.replica.is_some() {
+                // The in-process relay has no push channel: probe what it accepted on a cadence
+                // slower than presence, so the window shows other participants' edits.
+                shared = true;
+                view.replica_ticks = view.replica_ticks.saturating_add(1);
+                if view.replica_ticks >= 8 {
+                    view.replica_ticks = 0;
+                    replica_due.push(index);
+                }
             }
             let Some(pump) = view.room.as_mut() else { continue };
             shared = true;
@@ -958,6 +969,9 @@ impl PdfCraftApp {
                     Err(error) => view.presence.sync_failed(error.to_string()),
                 }
             }
+        }
+        for index in replica_due {
+            self.poll_room_edits_at(ctx, index);
         }
         // A hosted session's Save retries a base the cabinet did not take (a retryable failure),
         // on a cadence slower than the room's.

@@ -30,6 +30,8 @@ pub struct AnnotationNode {
     pub name: Option<String>,
     /// 0-based page of the comment.
     pub page: usize,
+    /// Index in the page's `/Annots`, the address an engine edit takes.
+    pub index: usize,
     /// `/Subtype`, as written (`Text`, `Highlight`, …).
     pub subtype: String,
     pub contents: Option<String>,
@@ -107,6 +109,7 @@ impl PdfView {
             .map(|annotation| AnnotationNode {
                 name: annotation.name.clone(),
                 page: annotation.page,
+                index: annotation.index,
                 subtype: annotation.subtype.clone(),
                 contents: annotation.contents.clone(),
                 author: annotation.author.clone(),
@@ -145,6 +148,11 @@ impl PdfView {
     /// The comment named `name`.
     pub fn annotation(&self, name: &str) -> Option<&AnnotationNode> {
         self.annotations.iter().find(|annotation| annotation.name.as_deref() == Some(name))
+    }
+
+    /// The comment at `index` in `page`'s `/Annots`, the address an engine edit takes.
+    pub fn annotation_at(&self, page: usize, index: usize) -> Option<&AnnotationNode> {
+        self.annotations.iter().find(|annotation| annotation.page == page && annotation.index == index)
     }
 
     /// The form field named `name`.

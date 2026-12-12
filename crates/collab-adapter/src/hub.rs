@@ -179,6 +179,20 @@ impl<H: LiveSession + Presence + Texts> PdfSession<H> {
         Ok(tail.len())
     }
 
+    /// Read what the relay accepted after this session's sequence. The in-process relay has no
+    /// push channel, so a probe joins after the sequence and leaves at once; a transport with a
+    /// push hands its entries to [`HubAdapter::apply_entry`] instead.
+    pub fn catch_up(&mut self) -> Result<Vec<Entry>, AdapterError> {
+        let request = JoinRequest { display: self.joined.peer.display.clone(), role: role(self.access), resume: Join::After(self.sequence) };
+        let joined = self.hub.join(&self.document, &request).map_err(session_error)?;
+        let tail = joined.tail.clone();
+        let _ = LiveSession::leave(&*self.hub, &self.document, &joined.session);
+        if let Some(last) = tail.last() {
+            self.sequence = last.sequence;
+        }
+        Ok(tail)
+    }
+
     /// The operations this session knows for a text, as they were published or applied.
     pub fn mirror(&self, text: &TextId) -> &[TextOp] {
         self.mirror.get(text).map(Vec::as_slice).unwrap_or_default()
