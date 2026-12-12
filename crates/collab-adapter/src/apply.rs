@@ -107,6 +107,9 @@ pub struct Applied {
     pub page_order: Vec<usize>,
     /// The effective box each page had before a `SetPageBox`, by page: its undo sets them back.
     pub box_copies: Vec<(usize, [f64; 4])>,
+    /// The template page a `ReviseTemplate` replaced, by name: the one-page PDF its undo puts
+    /// back.
+    pub template_copy: Option<(String, Vec<u8>)>,
 }
 
 /// Copies kept for undo; oldest are dropped past it.
@@ -201,6 +204,7 @@ impl PdfAdapter {
             PdfChange::RestorePage { at, copy, page_copy } => self.restore_page(at, copy, page_copy),
             PdfChange::SpawnTemplate { name, at, rename } => self.spawn_template(name, at, rename),
             PdfChange::SetTemplateHidden { name, hidden } => self.set_template_hidden(name, hidden),
+            PdfChange::ReviseTemplate { name, copy } => self.revise_template(name, copy),
             PdfChange::ReplacePages { pages, name, bytes, src_pages } => self.replace_pages(pages, name, bytes, src_pages),
             PdfChange::MovePages { pages, to } => self.move_pages(pages, to),
             PdfChange::ReversePages { pages } => self.reverse_pages(pages),
@@ -462,6 +466,21 @@ impl PdfAdapter {
         self.check_template(&name)?;
         self.write(Edit::SetTemplateHidden { name, hidden })?;
         Ok(Applied::default())
+    }
+
+    /// The template's own page as a one-page PDF: the revision a `ReviseTemplate` replaces and
+    /// its undo puts back, when it fits the channel.
+    pub fn template_copy(&self, name: &str) -> Result<Vec<u8>, AdapterError> {
+        let bytes = self.session.extract_template(self.id, name).map_err(|error| AdapterError::Refused(error.to_string()))?;
+        Ok(bytes.as_ref().clone())
+    }
+
+    fn revise_template(&mut self, name: String, copy: Vec<u8>) -> Result<Applied, AdapterError> {
+        self.check_template(&name)?;
+        self.check_page_copy(&copy)?;
+        let previous = self.template_copy(&name).ok().filter(|bytes| bytes.len() <= MAX_PAGE_COPY_BYTES);
+        self.write(Edit::ReviseTemplate { name: name.clone(), bytes: Arc::new(copy) })?;
+        Ok(Applied { template_copy: previous.map(|bytes| (name, bytes)), ..Applied::default() })
     }
 
     fn replace_pages(&mut self, pages: Vec<usize>, name: String, bytes: Vec<u8>, src_pages: Vec<usize>) -> Result<Applied, AdapterError> {

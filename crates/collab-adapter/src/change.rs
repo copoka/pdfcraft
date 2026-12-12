@@ -173,6 +173,10 @@ pub enum PdfChange {
     /// Show a page template at the end of the document, or take its page out again
     /// (`Template.hidden`, increment 1.17).
     SetTemplateHidden { name: String, hidden: bool },
+    /// Revise a template's own page: what it shows becomes page 0 of `copy`, as Replace Pages
+    /// does for a document page, naming the template rather than spawning a copy
+    /// (increment 1.19).
+    ReviseTemplate { name: String, copy: Vec<u8> },
     /// Replace the content of `pages` with `src_pages` of another PDF; the replaced pages keep
     /// their links, comments and bookmarks (increment 1.17).
     ReplacePages { pages: Vec<usize>, name: String, bytes: Vec<u8>, src_pages: Vec<usize> },
@@ -205,6 +209,7 @@ impl PdfChange {
             Self::RestorePage { .. } => "page.restore",
             Self::SpawnTemplate { .. } => "page.template.spawn",
             Self::SetTemplateHidden { .. } => "page.template.hidden",
+            Self::ReviseTemplate { .. } => "page.template.revise",
             Self::ReplacePages { .. } => "page.replace",
             Self::MovePages { .. } => "page.move",
             Self::ReversePages { .. } => "page.reverse",
@@ -229,6 +234,7 @@ impl PdfChange {
             | Self::RestorePage { .. }
             | Self::SpawnTemplate { .. }
             | Self::SetTemplateHidden { .. }
+            | Self::ReviseTemplate { .. }
             | Self::ReplacePages { .. }
             | Self::MovePages { .. }
             | Self::ReversePages { .. }
@@ -274,6 +280,14 @@ impl PdfChange {
             }
             Self::InsertBlankPage { width, height, .. } => PdfSchema::check_page_size(*width, *height),
             Self::SpawnTemplate { name, .. } | Self::SetTemplateHidden { name, .. } => PdfSchema::check_bytes(Kind::Document, Property::Name, name),
+            Self::ReviseTemplate { name, copy } => {
+                PdfSchema::check_bytes(Kind::Document, Property::Name, name)?;
+                PdfSchema::check_len(Kind::Page, Property::PageCopy, copy.len())?;
+                if !copy.starts_with(b"%PDF-") {
+                    return Err(AdapterError::Invalid("a template revision must come from a PDF file".into()));
+                }
+                Ok(())
+            }
             Self::ReplacePages { pages, name, bytes, src_pages } => {
                 PdfSchema::check_bytes(Kind::Document, Property::Name, name)?;
                 PdfSchema::check_len(Kind::Page, Property::PageCopy, bytes.len())?;
@@ -318,6 +332,9 @@ impl PdfChange {
                 name: bounded_text(value, "name", Kind::Document, Property::Name)?,
                 hidden: value.get("hidden").and_then(Value::as_bool).ok_or(AdapterError::Missing("hidden"))?,
             }),
+            "page.template.revise" => {
+                Ok(Self::ReviseTemplate { name: bounded_text(value, "name", Kind::Document, Property::Name)?, copy: page_copy_field(value)? })
+            }
             "page.replace" => replace_from(value),
             "page.move" => Ok(Self::MovePages { pages: pages_field(value)?, to: index(value, "to")? }),
             "page.reverse" => Ok(Self::ReversePages { pages: pages_field(value)? }),
@@ -377,6 +394,7 @@ impl PdfChange {
                 json!({"action": self.action(), "name": name, "at": at, "rename": rename})
             }
             Self::SetTemplateHidden { name, hidden } => json!({"action": self.action(), "name": name, "hidden": hidden}),
+            Self::ReviseTemplate { name, copy } => json!({"action": self.action(), "name": name, "bytes": base64_encode(copy)}),
             Self::ReplacePages { pages, name, bytes, src_pages } => {
                 json!({"action": self.action(), "pages": pages, "name": name, "bytes": base64_encode(bytes), "src_pages": src_pages})
             }
@@ -1000,6 +1018,7 @@ mod tests {
             (PdfChange::RestorePage { at: 1, copy: None, page_copy: Some(pdf_copy()) }, "page.restore", Structural),
             (PdfChange::SpawnTemplate { name: "Blank".into(), at: 2, rename: true }, "page.template.spawn", Structural),
             (PdfChange::SetTemplateHidden { name: "Blank".into(), hidden: false }, "page.template.hidden", Structural),
+            (PdfChange::ReviseTemplate { name: "Blank".into(), copy: pdf_copy() }, "page.template.revise", Structural),
             (
                 PdfChange::ReplacePages { pages: vec![0, 2], name: "other.pdf".into(), bytes: pdf_copy(), src_pages: vec![0, 1] },
                 "page.replace",

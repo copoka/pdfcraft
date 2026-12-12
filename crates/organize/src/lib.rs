@@ -44,7 +44,7 @@ pub use outline::{
     move_bookmark, rename_bookmark, set_bookmark_color, set_bookmark_open, set_bookmark_page, set_bookmark_style, top_level_bookmarks,
 };
 pub use outline_io::{MAX_IMPORT_BOOKMARKS, OutlineNode, OutlineTree, import_outline, outline_tree, unmapped, view_arity};
-pub use templates::{Template, set_template_hidden, spawn_template, templates};
+pub use templates::{Template, extract_template, revise_template, set_template_hidden, spawn_template, templates};
 pub use transition::{TRANSITION_DIRECTIONS, TRANSITION_STYLES, Transition, TransitionSpec, set_transition};
 pub use view::{InitialView, displays_doc_title, initial_view, set_initial_view};
 
@@ -624,15 +624,27 @@ pub fn replace_pages(doc: &mut Document, targets: &[usize], src: &Document, src_
     if targets.len() != src_pages.len() || targets.is_empty() {
         return Err(OrganizeError::Invalid(format!("{} pages can't replace {}", src_pages.len(), targets.len())));
     }
+    let all = walk(doc)?;
+    let targets: Vec<ObjRef> = targets.iter().map(|target| all[*target].0).collect();
+    replace_shown(doc, &targets, src, src_pages)
+}
+
+/// Replace what each target page shows (its contents, resources and boxes) with the matching page
+/// of `src`. The targets are page objects, so this also rewrites a page that is not in the page
+/// tree, such as a hidden template's own page.
+pub(crate) fn replace_shown(doc: &mut Document, targets: &[ObjRef], src: &Document, src_pages: &[usize]) -> Result<(), OrganizeError> {
+    if targets.len() != src_pages.len() || targets.is_empty() {
+        return Err(OrganizeError::Invalid(format!("{} pages can't replace {}", src_pages.len(), targets.len())));
+    }
+    let n = page_count(doc)?;
     let imported = import_pages(doc, src, src_pages, n)?;
     let all = walk(doc)?;
     const SHOWN: [&[u8]; 8] = [b"Contents", b"Resources", b"MediaBox", b"CropBox", b"BleedBox", b"TrimBox", b"ArtBox", b"Rotate"];
-    for (t, new) in targets.iter().zip(&imported) {
+    for (target, new) in targets.iter().zip(&imported) {
         // The imported page with its inherited attributes resolved.
         let (_, inherited) = all.iter().find(|(r, _)| r == new).cloned().unwrap_or((*new, Dict::new()));
         let src_dict = doc.get(*new).as_dict().cloned().unwrap_or_default();
-        let target = all[*t].0;
-        doc.update_dict(target, |d| {
+        doc.update_dict(*target, |d| {
             for k in SHOWN {
                 match src_dict.get(k).or_else(|| inherited.get(k)) {
                     Some(v) => d.set(k.to_vec(), v.clone()),

@@ -17,10 +17,14 @@ fn note(contents: &str, author: &str) -> Edit {
 
 /// An app whose one document is open and whose edit path joined the room as Ada.
 fn harness(hub: Arc<MockHub>, document: DocumentId) -> Harness<'static, PdfCraftApp> {
+    harness_with(hub, document, crate::support::fixtures::pdf_pages(1))
+}
+
+/// An app whose one document, opened from `bytes`, joined the room as Ada.
+fn harness_with(hub: Arc<MockHub>, document: DocumentId, bytes: Vec<u8>) -> Harness<'static, PdfCraftApp> {
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(move |cc| {
         crate::support::install_runtime(&cc.egui_ctx);
         let mut app = crate::support::test_app(crate::support::host());
-        let bytes = crate::support::fixtures::pdf_pages(1);
         app.open_bytes(&egui::Context::default(), "room-edit.pdf", None, bytes.clone()).unwrap();
         let session = PdfSession::join(hub, document, "Ada", Access::Edit, Join::New).expect("Ada joins");
         let replica = PdfAdapter::open("ada.pdf", bytes).expect("Ada's replica opens");
@@ -73,6 +77,36 @@ fn a_remote_edit_reaches_the_window() {
     assert_eq!(document.info.annotations.len(), 1, "the window shows the remote note");
     assert_eq!(document.info.annotations[0].contents.as_deref(), Some("from Bo"));
     assert_eq!(document.info.annotations[0].author.as_deref(), Some("Bo"));
+}
+
+#[test]
+fn a_window_template_revision_goes_through_the_room_and_reaches_the_other_replica() {
+    let hub = Arc::new(MockHub::new());
+    let mut bo = PdfReplica::new(
+        PdfSession::join(Arc::clone(&hub), DocumentId::new("room-template"), "Bo", Access::Edit, Join::New).expect("Bo joins"),
+        PdfAdapter::open("bo.pdf", crate::support::fixtures::pdf_template()).expect("Bo's replica opens"),
+    )
+    .expect("Bo's replica joins the room");
+    let mut h = harness_with(Arc::clone(&hub), DocumentId::new("room-template"), crate::support::fixtures::pdf_template());
+    let ctx = h.ctx.clone();
+
+    let revise = Edit::ReviseTemplate { name: "Blank".to_owned(), bytes: Arc::new(crate::support::fixtures::pdf_other()) };
+    assert!(h.state_mut().apply_edit(&ctx, revise), "the room takes a template revision the window makes");
+    assert_eq!(bo.catch_up().expect("Bo catches up").len(), 1, "the revision reached the other replica");
+    assert!(bo.base().expect("Bo saves").windows(5).any(|window| window == b"Other"), "Bo's template page shows the revision");
+
+    // Show the template's own page: the window shows the revision's size, and the change is one
+    // more ordered page-tree operation through the same room.
+    assert!(
+        h.state_mut().apply_edit(&ctx, Edit::SetTemplateHidden { name: "Blank".to_owned(), hidden: false }),
+        "the room takes the template page being shown"
+    );
+    let id = h.state().views[0].id;
+    let document = h.state().session.get(id).expect("the window's document");
+    assert_eq!(document.info.pages.len(), 2, "the template's own page is in the page tree");
+    assert_eq!((document.info.pages[1].width, document.info.pages[1].height), (400.0, 500.0), "the shown page is the revision's");
+    assert_eq!(bo.catch_up().expect("Bo catches up").len(), 1, "the ordered show reached Bo too");
+    assert_eq!(bo.view().pages.len(), 2);
 }
 
 #[test]

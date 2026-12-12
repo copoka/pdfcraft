@@ -207,6 +207,7 @@ impl<H: LiveSession + Presence + Texts> PdfReplica<H> {
             Edit::DuplicatePages { pages, at } if !pages.is_empty() => Ok(PdfChange::DuplicatePages { pages: pages.clone(), at: *at }),
             Edit::SpawnTemplate { name, at, rename } => Ok(PdfChange::SpawnTemplate { name: name.clone(), at: *at, rename: *rename }),
             Edit::SetTemplateHidden { name, hidden } => Ok(PdfChange::SetTemplateHidden { name: name.clone(), hidden: *hidden }),
+            Edit::ReviseTemplate { name, bytes } => Ok(PdfChange::ReviseTemplate { name: name.clone(), copy: bytes.as_ref().clone() }),
             Edit::ReplacePages { pages, name, bytes, src_pages } if !pages.is_empty() => {
                 Ok(PdfChange::ReplacePages { pages: pages.clone(), name: name.clone(), bytes: bytes.as_ref().clone(), src_pages: src_pages.clone() })
             }
@@ -303,6 +304,7 @@ impl<H: LiveSession + Presence + Texts> PdfReplica<H> {
             PdfChange::DuplicatePages { pages, at } => Ok(Edit::DuplicatePages { pages: pages.clone(), at: *at }),
             PdfChange::SpawnTemplate { name, at, rename } => Ok(Edit::SpawnTemplate { name: name.clone(), at: *at, rename: *rename }),
             PdfChange::SetTemplateHidden { name, hidden } => Ok(Edit::SetTemplateHidden { name: name.clone(), hidden: *hidden }),
+            PdfChange::ReviseTemplate { name, copy } => Ok(Edit::ReviseTemplate { name: name.clone(), bytes: Arc::new(copy.clone()) }),
             PdfChange::ReplacePages { pages, name, bytes, src_pages } => {
                 Ok(Edit::ReplacePages { pages: pages.clone(), name: name.clone(), bytes: Arc::new(bytes.clone()), src_pages: src_pages.clone() })
             }
@@ -500,6 +502,10 @@ fn step_of(change: &PdfChange, applied: &Applied) -> Option<Step> {
         PdfChange::RestorePage { at, .. } => change_step(change, PdfChange::DeletePages { pages: vec![*at] }),
         PdfChange::SpawnTemplate { .. } => change_step(change, PdfChange::DeletePages { pages: vec![applied.page_at?] }),
         PdfChange::SetTemplateHidden { name, hidden } => change_step(change, PdfChange::SetTemplateHidden { name: name.clone(), hidden: !hidden }),
+        PdfChange::ReviseTemplate { .. } => {
+            let (name, copy) = applied.template_copy.clone()?;
+            change_step(change, PdfChange::ReviseTemplate { name, copy })
+        }
         PdfChange::ReplacePages { .. } => {
             if applied.page_copies.is_empty() {
                 return None;

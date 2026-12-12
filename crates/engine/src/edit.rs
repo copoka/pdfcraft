@@ -59,6 +59,13 @@ pub enum Edit {
         name: String,
         hidden: bool,
     },
+    /// Revise template `name`'s own page: replace what it shows with page 0 of `bytes`, as Replace
+    /// Pages does for a page of the document. A page-tree change that names the template's page
+    /// rather than spawning a copy (increment 1.19).
+    ReviseTemplate {
+        name: String,
+        bytes: Arc<Vec<u8>>,
+    },
     /// Replace Pages: the content of `pages` is replaced by `src_pages` of another PDF; the
     /// pages' links, comments and bookmarks stay.
     ReplacePages {

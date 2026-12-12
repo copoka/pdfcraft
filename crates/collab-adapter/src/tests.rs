@@ -1692,6 +1692,40 @@ fn a_template_change_spawns_shows_and_hides_pages() {
 }
 
 #[test]
+fn a_template_revision_names_the_template_page_and_keeps_its_previous_revision() {
+    let mut ada = PdfAdapter::open("template.pdf", template_fixture()).expect("the template fixture opens");
+    let mut bo = PdfAdapter::open("template.pdf", template_fixture()).expect("the template fixture opens");
+
+    let revise = PdfChange::ReviseTemplate { name: "Blank".to_owned(), copy: other_fixture() };
+    let applied = ada.submit(Access::Edit, revise.clone()).expect("an editor revises the template's own page");
+    bo.apply(revise.clone()).expect("the accepted revision");
+    assert_eq!(ada.page_count(), 1, "a revision adds no page");
+    assert_eq!(ada.view(), bo.view(), "both replicas agree");
+    assert!(ada.save().expect("Ada saves").windows(5).any(|window| window == b"Other"), "the template's page now shows Other");
+
+    // The adapter kept the revision the template had: its undo is the same change with those bytes.
+    let (name, previous) = applied.template_copy.expect("the previous revision is kept for the undo");
+    assert_eq!(name, "Blank");
+    assert!(previous.starts_with(b"%PDF-"));
+    let restore = PdfChange::ReviseTemplate { name, copy: previous };
+    ada.submit(Access::Edit, restore.clone()).expect("the undo puts the old revision back");
+    bo.apply(restore).expect("the accepted undo");
+    assert_eq!(ada.view(), bo.view());
+    assert!(ada.save().expect("Ada saves").windows(8).any(|window| window == b"Template"), "the template's page shows its own text again");
+
+    // A revision outside the projection is refused before the document changes.
+    let unknown = PdfChange::ReviseTemplate { name: "Missing".to_owned(), copy: other_fixture() };
+    assert!(matches!(ada.submit(Access::Edit, unknown), Err(AdapterError::Conflict(_))));
+    let not_pdf = PdfChange::ReviseTemplate { name: "Blank".to_owned(), copy: b"not a PDF".to_vec() };
+    assert!(matches!(ada.submit(Access::Edit, not_pdf), Err(AdapterError::Invalid(_))));
+    let too_large = PdfChange::ReviseTemplate { name: "Blank".to_owned(), copy: vec![b' '; crate::schema::MAX_PAGE_COPY_BYTES + 1] };
+    assert!(matches!(too_large.check(), Err(AdapterError::OverBound { .. })));
+    // A commenter may not revise a template: it is a structural page-tree change.
+    assert!(matches!(ada.submit(Access::Comment, revise), Err(AdapterError::Forbidden)));
+    assert_eq!(ada.page_count(), 1, "the refusals changed nothing");
+}
+
+#[test]
 fn a_replace_change_rewrites_several_pages_and_keeps_their_copies() {
     let mut ada = open(3);
     let mut bo = open(3);
@@ -1843,6 +1877,19 @@ fn a_template_page_and_a_replaced_page_undo_and_redo_in_the_room() {
     assert!(ada.base().expect("the base saves").windows(6).any(|window| window == b"Page 1"), "the undo put the old pages back");
     assert!(!ada.redo().expect("the replace's redo runs").is_empty());
     assert!(ada.base().expect("the base saves").windows(5).any(|window| window == b"Other"), "the redo replaced them again");
+
+    // A template's own page is revised by name, and the undo puts its previous revision back.
+    let mut ada = PdfReplica::new(
+        live_session(&Arc::new(MockHub::new()), Access::Edit, "ada-3", Join::New),
+        PdfAdapter::open("template.pdf", template_fixture()).expect("the template fixture opens"),
+    )
+    .expect("Ada joins a fresh room");
+    assert!(ada.submit(&pdfcraft_engine::Edit::ReviseTemplate { name: "Blank".to_owned(), bytes: Arc::new(other_fixture()) }).is_ok());
+    assert!(ada.base().expect("the base saves").windows(5).any(|window| window == b"Other"), "the template's page shows the revision");
+    assert!(!ada.undo().expect("the revision's undo runs").is_empty());
+    assert!(ada.base().expect("the base saves").windows(8).any(|window| window == b"Template"), "the undo put the old revision back");
+    assert!(!ada.redo().expect("the revision's redo runs").is_empty());
+    assert!(ada.base().expect("the base saves").windows(5).any(|window| window == b"Other"), "the redo revised it again");
 }
 
 /// The page order of a saved base, as the text each page shows, read through the engine.
