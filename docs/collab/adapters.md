@@ -582,3 +582,40 @@ pdfcraft-engine` 60 of 60, `clippy` green for the adapter and `pdfcraft-ui-egui`
 `-D warnings`), `test -p pdfcraft-ui-egui --test it` 1727 of 1727 (9 ignored), including a local
 edit reaching the other replica, a remote edit reaching the window, and a single-user document
 keeping the ordinary path; `cargo xtask layers` 40 crates OK. `.github` and `bd573ed6` untouched.
+
+## Increment 1.16: ink, line, stamp, multi-page and the room's undo (2026-12-12)
+
+`PdfChange` now carries the shapes the window already draws and the page changes it
+already makes. `Mark` gains `Line` (`/LE` endings by their names), `Ink` (strokes) and
+`Stamp` (the palette's `StampKind` by `/Name`, a dynamic stamp's `by` line); `PdfSchema`
+bounds the new payloads (`Strokes` 1024, `Points` 65 536 across a drawing, `StampText`
+256 bytes) and `Mark::check` refuses a locally built mark over a bound, so a local edit
+fails where a body read from the wire fails. A custom stamp (its picture is an object
+reference no replica holds) and a text box stay outside the projection and are refused
+before the document changes.
+
+The structural changes take pages: `RotatePages`, `DeletePages` and `DuplicatePages`
+carry `pages: Vec<usize>` and travel as one ordered command under `pdf.page-tree`, so
+several pages move in one change and every replica applies the same ordered edit; the
+reader still accepts the earlier single `page`/`source` body. A delete keeps a copy per
+page (`Applied::page_copies`) and a deleted comment's body (`Applied::body`), which is
+what a replica can restore it with.
+
+The room's per-user undo is `Replica::can_undo`/`undo`: the inverse is a new operation,
+never a snapshot. An added comment is deleted, a deleted one restored from the body the
+room broadcasts, a whole-string property put back by its inverse `TextOp`s through
+`undo_text`, a rotation rotated back, the pages a delete removed put back at their
+positions, and the copies a duplicate inserted deleted. Only this participant's
+submitted edits enter the history; a remote entry never does, so Undo cannot take back a
+peer's change. In `pdfcraft-ui-egui`, `history_step` takes Undo from the replica when one
+is attached and no longer calls `Session::undo` (the room keeps no local snapshots).
+
+Gate on `agents`: `fmt --all -- --check` clean, `metadata --locked` OK, `test -p
+pdfcraft-collab-adapter` 60 of 60, `clippy` green for the adapter and `pdfcraft-ui-egui`
+(all targets, `-D warnings`), `test -p pdfcraft-ui-egui --test it` 1728 of 1728 (9
+ignored, including the window's Undo taking back only its own edit), `cargo xtask layers`
+40 crates OK. `.github` and the `bd573ed6` pin are untouched; `origin/main` is 0 behind.
+
+Next: move the pin to `#8139`'s merge commit when it lands, then take the remaining
+projection (`text box`, fill and border style properties, template and replace-pages
+changes) and give the room a redo that is an inverse of the undo.

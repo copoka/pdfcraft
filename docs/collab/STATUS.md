@@ -7006,3 +7006,35 @@ pdfcraft-engine` 60 of 60, `clippy` green for the adapter and `pdfcraft-ui-egui`
 
 Next: move the pin to `#8139`'s merge commit when it lands, then widen `PdfChange` (ink, stamp,
 line, and multi-page structural edits) and the room's undo.
+
+## Increment 1.16: widened `PdfChange` and the room's per-user undo (2026-12-12)
+
+`PdfChange` now carries ink, line and stamp, and the page changes take several pages.
+`Mark` gains `Line { from, to, start, end }` (line endings by their `/LE` names), `Ink
+{ strokes }` and `Stamp { rect, stamp, by }` (the palette's `StampKind` by `/Name`); the
+schema bounds them (`Strokes` 1024, `Points` 65 536, `StampText` 256 bytes) and
+`Mark::check` refuses a locally built mark over a bound, as the body reader does. A
+custom stamp and a text box stay outside the projection and are refused before the
+document changes. `RotatePages`, `DeletePages` and `DuplicatePages` carry `pages:
+Vec<usize>` and travel as one ordered command under the page-tree scope; the reader
+accepts the earlier single `page`/`source` body.
+
+`crates/collab-adapter/src/replica.rs` adds the room's per-user undo: `Replica::can_undo`
+and `undo` turn this participant's last submitted edit into a new inverse operation. An
+added comment is deleted, a deleted one restored from the body the room broadcasts (a
+multi-page delete restores each page from `Applied::page_copies`), a whole-string
+property goes back through its inverse `TextOp`s, a rotation rotates back, a duplicate's
+copies are deleted. Remote entries never enter the history, so Undo takes back only the
+window's own edit. In `pdfcraft-ui-egui`, `history_step` takes Undo from the attached
+replica instead of `Session::undo`; a document without a replica is unchanged.
+
+Gate on `agents` (`CRAFT_I18N_DIR`, `CRAFT_FONTS_DIR`, `umask 022`): `fmt --all --
+--check` clean, `metadata --locked` OK, `test -p pdfcraft-collab-adapter` 60 of 60,
+`clippy` green for the adapter and `pdfcraft-ui-egui` (`-D warnings`), `test -p
+pdfcraft-ui-egui --test it` 1728 of 1728 (9 ignored, including the window's Undo),
+`cargo xtask layers` 40 crates OK. `.github` and the `bd573ed6` pin are untouched;
+`origin/main` is 0 behind.
+
+Next: move the pin to `#8139`'s merge commit when it lands; then the rest of the
+projection (text box, fill and border style, template and replace-pages changes) and a
+room redo that inverts the undo.
