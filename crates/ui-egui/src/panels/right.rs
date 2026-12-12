@@ -52,6 +52,7 @@ pub fn panel_body(app: &mut PdfCraftApp, ui: &mut egui::Ui, cx: &mut BodyCx<'_>,
         let comment_allowed = doc.allows_annotation();
         match panel {
             RightPanel::Comments => {
+                crate::presence::participants_row(ui, &view.presence);
                 if let Some(e) = crate::comments_panel::show(ui, doc, view, prefs, comment_allowed, &mut result.nav) {
                     result.edit = Some(e);
                 }

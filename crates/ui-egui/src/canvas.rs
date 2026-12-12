@@ -169,6 +169,9 @@ pub struct DocView {
     shown_boxes: crate::shown_boxes::ShownBoxes,
     /// Everything the page body touches: the tools' and editors' state, the text selection, the pages placed.
     pub session: PageSession,
+    /// Who else is in this document, their selections and the connection's state. A single-user
+    /// document is an empty [`crate::presence::PresenceView`], which draws nothing.
+    pub presence: crate::presence::PresenceView,
     /// The momentary tools (Space for the Hand, with Cmd or Alt the Zoom), held across passes by the tool host.
     pub(crate) momentary: Momentary,
     /// The navigation options `momentary` was made with: its Hand and Zoom tools keep them, so a change of the user's
@@ -610,6 +613,7 @@ impl DocView {
             view: PageViewState::from_defaults(&defaults),
             shown_boxes: Default::default(),
             session: PageSession::new(info, highlight_fields),
+            presence: crate::presence::PresenceView::single(),
             momentary: Momentary::new(NavigationOptions::default()),
             momentary_options: NavigationOptions::default(),
             revisions: PageRevisions::default(),
@@ -929,6 +933,8 @@ struct PageBodyCx<'a> {
     view_key: u64,
     /// What the page tool reads besides the session; its `pages` is filled from the body each run.
     tools: page_tools::PageToolCx<'a>,
+    /// The document's presence: remote selections are painted under the local overlays.
+    presence: &'a crate::presence::PresenceView,
     /// Animation effects apply (the preference after Reduce Motion), for full screen's transitions.
     animates: bool,
     prefs: &'a comments::CommentPrefs,
@@ -1452,6 +1458,9 @@ fn page_body(ui: &mut egui::Ui, body: &PageBody<'_>, callbacks: &mut PageCallbac
         parts_out.hovered.as_ref().map(|(owner, _)| owner),
     )
     .show_at(ui, body.rect);
+    // Other people's selections sit over the page and its form base, under the local tools'
+    // overlays: a reader's own selection always wins the pixels it shares with a peer's.
+    crate::presence::paint_remote(ui, body.pages, cx.rotation, cx.sizes, cx.presence);
     let view_picked = session.picked_image;
     let kept = session.area_pick.filter(|_| !session.box_drag.is_active());
     for (page, xf, page_tabs) in &tabs {
@@ -1755,6 +1764,9 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     // Full screen shows the pages on black, as production does.
     let surround = if app.full_screen_document() { PasteboardColor::Black } else { PasteboardColor::Default };
     let view = &mut app.views[index];
+    // The local participant's page follows the view, so the room sees where this reader is. A
+    // single-user view ignores it.
+    view.presence.set_page(view.view.current);
     // PLAN: assumed `page_tools::seen_tool(&PageSession, QuickTool) -> QuickTool`, the placing rule `page_tool`
     // applies (copied comments on the pointer make the page see Select), so the parts gate on the same tool.
     let tool = page_tools::seen_tool(&view.session, chosen);
@@ -1812,7 +1824,7 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
     };
     let view_key = view.view_key();
     let shown_boxes = if app.show_page_boxes { view.shown_boxes.get(doc) } else { Default::default() };
-    let DocView { view: state, session, momentary, revisions, reports, page_sizes, .. } = &mut *view;
+    let DocView { view: state, session, momentary, revisions, reports, page_sizes, presence, .. } = &mut *view;
     let tools = page_tools::PageToolCx {
         doc,
         info,
@@ -1863,6 +1875,7 @@ pub fn document_area_at(app: &mut PdfCraftApp, index: usize, rect: Rect, ui: &mu
         sizes: &page_sizes[..],
         view_key,
         tools,
+        presence: &*presence,
         animates: !app.animation_effects.reduced(None),
         present_at,
         veiled,

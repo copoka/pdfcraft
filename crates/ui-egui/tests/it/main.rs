@@ -78,6 +78,7 @@ mod pointer;
 mod portfolio;
 mod preferences;
 mod prepare;
+mod presence;
 mod print;
 mod print_custom_paper_names;
 mod print_late_printer_list;

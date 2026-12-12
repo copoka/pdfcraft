@@ -321,3 +321,29 @@ the fork keeps its own workflows and the push needs no `workflow` scope; every o
 hand edit. The adapter, the engine and the server crates are untouched by the merge; the host
 `agents` gate (`fmt`, `metadata --locked`, `cargo xtask ci`) and the journal entry are in
 `STATUS.md`.
+
+## Increment 1.8: presence and the shared-session UX (2026-12-12)
+
+`crates/ui-egui/src/presence.rs` is the TASK §4 surface without a wire change. The model is
+app-side and protocol-free: `PresenceView` holds the local participant (`Local`), the other
+`Peer`s, each peer's `Selection` in that page's view-space points, the four `Role`s the daemon
+enforces and the `SyncState` (`Offline | Connecting | Live | Error`). `PresenceView::single()`
+is the default on every `DocView`, so a single-user document has no row, no status line and no
+remote paint; the adapter, the wire and the craft-libs pin are untouched.
+
+- The Comments panel draws a `Participants` row above the framework's panel: names, roles and
+  pages, with `Role::List`/`Role::ListItem` and the person's name on each item, and the sync
+  state as `Role::Status` (an error carries its text). A `Viewer` or `Commenter` is marked
+  "View only" / "Comment only" before a click is refused; the local page follows the view each
+  pass (`PresenceView::set_page`).
+- Remote selections are painted through `PageXform` over the page and its form base, under the
+  local tools' overlays, in the peer's `craft_ui::presence::colour_for` colour with a name tag.
+- `crates/ui-egui/tests/it/presence.rs` drives the real app: no list alone, a named list with
+  roles and pages in a room, the viewer marker and an error's text.
+
+The gate on the host `agents`: `cargo fmt --all -- --check`, `cargo metadata --locked --no-deps`,
+`cargo clippy -p pdfcraft-ui-egui --all-targets --no-deps -- -D warnings`, the crate's 493 lib
+tests (single-threaded; the LibreOffice conversion case is the known host red) and the 1717
+`tests/it` tests pass. `cargo xtask ci` is 9 of 11 as on `origin/main`; its two reds are the host
+environment (workspace `clippy` on upstream `crates/render`, the LibreOffice `open_worker` case),
+not this change.

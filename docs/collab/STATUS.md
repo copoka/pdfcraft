@@ -6723,3 +6723,29 @@ the one dispatch attempt (item `pdfcraft-fork-actions-disabled`). House rules: u
 
 Next: increment 2 (`DocSchema`/`HubAdapter`) when the RFC-0020 contracts PR opens; until then the
 drift check and the host gate keep the truth green.
+
+## Presence and the shared-session UX (2026-12-12T10:00Z)
+
+Increment 1.8 (TASK §4, no contracts PR): `crates/ui-egui/src/presence.rs` adds the
+protocol-free presence model and its drawing, wired into the Comments panel and the canvas.
+`PresenceView` carries the local participant, the peers, the four roles, each peer's page and
+selection in page view-space points, and the sync state (`Offline`/`Connecting`/`Live`/`Error`).
+Its `single()` default sits on every `DocView`, so a single-user document draws nothing and its
+layout is unchanged. The Comments panel gets a `Participants` row: names, roles and pages with
+`Role::List`/`ListItem` and the person's name on each item, the connection as `Role::Status`, and
+a "View only"/"Comment only" mark for a restricted reader. Remote selections are painted through
+`PageXform` under the local overlays, in the peer's shared `craft_ui::presence` colour. The
+adapter, the wire and the craft-libs pin are untouched; `.github` is untouched.
+
+Gate on `agents` (env at the pinned `866aff71` catalogs and `craft-fonts`): `fmt --check` clean,
+`metadata --locked` OK, `clippy -p pdfcraft-ui-egui --all-targets --no-deps -D warnings` green,
+493 lib tests green single-threaded (the LibreOffice `open_worker` case skipped as the known host
+red), 1717 `tests/it` tests green (9 ignored), including `tests/it/presence.rs`. `cargo xtask ci`
+is 9 of 11 with the same two host-environment reds as the 2026-12-11 run (upstream
+`crates/render` clippy, LibreOffice conversion), not this change.
+
+`origin/main` moved to `4ba163843` (two README docs commits) and is merged into the truth branch
+next; the fork PR `copoka/pdfcraft#2` carries the same tree. Next: the contracts PR's session and
+presence surface replaces `PresenceView::set_peers`/`set_sync` with the live feed; increment 2
+(`DocSchema`/`HubAdapter`) still waits for it. Fork Actions stay disabled (item
+`pdfcraft-fork-actions-disabled`).

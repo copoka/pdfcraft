@@ -37,6 +37,7 @@ macro_rules! tl_ctx {
 }
 pub mod canvas;
 mod chrome;
+pub mod presence;
 pub use combine_ui::{CombineView, Lock as CombineLock, SortKey};
 mod commands;
 pub mod control;
