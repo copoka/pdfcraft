@@ -642,3 +642,38 @@ change and its inverse, and `Replica::redo` resubmits the forward one; a text st
 value and recomputes a fresh inverse after each redo, because the undo left the forward
 operations' elements as tombstones. Remote entries enter neither history; a new local edit drops
 the Redo stack. The UI takes Redo from the attached replica in the same place it takes Undo.
+
+## Increment 1.18: the page-tree remainder (2026-12-12)
+
+`PdfChange` now carries the page commands the window already has. `MovePages { pages, to }` moves a
+run of pages as one ordered change (the position clamps to the end), `ReversePages { pages }`
+reverses them among their own slots, and `InsertBlankPage { at, width, height }` adds a page every
+replica builds from the same numbers. `SetPageBox { pages, which, spec }` sets, resets or insets
+one box (media, crop, bleed, trim or art) with `BoxSpec::Remove`, `Rect` or `Margins`. The wire
+names are `page.move`, `page.reverse`, `page.insert_blank` and `page.box`; a body is
+`{"pages": [...], "box": "crop", "spec": {"margins": [...]}}` and the reader still accepts the
+earlier single `page`/`source` shape.
+
+The bounds are one gate again: `PdfSchema::check_page_size` refuses a blank page outside
+ISO 32000-2 Annex C's 14 400 pt limit, `check_box_rect` a box that is not four finite numbers
+enclosing a point, `check_margins` negative or non-finite margins, and `PdfChange::check` refuses
+an empty page list, a reverse of fewer than two distinct pages and removing the media box. A local
+change and a body read from the wire fail in the same place, before `PdfAdapter::apply`,
+`PdfSchema::body` or the replica's `submit` reaches the document.
+
+The undo keeps what each page had: a move records the order it left and is undone by the
+single-page moves that restore the previous order (a non-adjacent block cannot be put back by one
+move), a reverse is its own inverse, an inserted blank page is deleted where it went, and a box
+change keeps every page's effective box before the change, its undo setting each back with
+`BoxSpec::Rect`. The window's edit path maps all four through `PdfReplica`, and a remote change
+comes back as the same `Edit`.
+
+Tests: adapter 71/71 (a move, a reverse, a blank page and two boxes converging across replicas;
+each one's undo and redo in the room; a commenter's refusal), ui-egui it 1730/1730 (9 ignored,
+including a window page change reaching the other replica). Gate on `agents` (`CRAFT_I18N_DIR`,
+`CRAFT_FONTS_DIR`): fmt and `metadata --locked` clean, clippy `-D warnings` for the adapter and
+ui-egui, `cargo xtask layers` 40 crates OK. `.github` and the `bd573ed6` pin are untouched;
+`origin/main` is 0 behind.
+
+Next: move the pin to `#8139`'s merge commit when it lands; then a template's own page as a
+revision (a page-tree change that names the template's page rather than spawning a copy).

@@ -7068,3 +7068,33 @@ ui-egui, `cargo xtask layers` 40 crates OK. `.github` and the `bd573ed6` pin are
 
 Next: move the pin to `#8139`'s merge commit when it lands; then the remaining page-tree surface
 (move, reverse, insert-blank pages, page boxes) and a template's own page as a revision.
+
+## Increment 1.18: the page-tree remainder (2026-12-12)
+
+`PdfChange` now carries the rest of the page tree the window edits: `MovePages { pages, to }` (one
+ordered run, clamped to the end), `ReversePages { pages }`, `InsertBlankPage { at, width, height }`
+and `SetPageBox { pages, which, spec }` (media/crop/bleed/trim/art, `Remove`/`Rect`/`Margins`). The
+wire names are `page.move`, `page.reverse`, `page.insert_blank` and `page.box`; a body read from the
+earlier single `page`/`source` shape still reads.
+
+Bounds stay one gate: `PdfSchema::check_page_size` (ISO 32000-2 Annex C, 14 400 pt),
+`check_box_rect` (four finite numbers enclosing a point), `check_margins` (zero or more), and
+`PdfChange::check` refuses an empty page list, a reverse of fewer than two distinct pages and
+removing the media box — before `PdfAdapter::apply`, `PdfSchema::body` or a replica's `submit`.
+
+Undo keeps what each page had. A move stores the order it left; because a non-adjacent block cannot
+be put back by one move, its undo is the single-page moves that restore the previous order. A
+reverse is its own inverse; a blank page's undo deletes it where it went; a box change keeps every
+page's effective box before the change and sets each back with `BoxSpec::Rect`. Redo resubmits the
+forward change. The window's path maps all four through `PdfReplica`, a remote change comes back as
+the same `Edit`, and roles gate them as structural changes.
+
+Tests: adapter 71/71 (move, reverse, blank page and two boxes converging; each undo and redo in the
+room; a commenter's refusal; bounds in `schema.rs`/`change.rs`), ui-egui it 1730/1730 (9 ignored,
+including a window page change reaching the other replica). Gate on `agents` (`CRAFT_I18N_DIR`,
+`CRAFT_FONTS_DIR`): fmt and `metadata --locked` clean, clippy `-D warnings` for the adapter and
+ui-egui, `cargo xtask layers` 40 crates OK. `.github` and the `bd573ed6` pin are untouched;
+`origin/main` is 0 behind (the 2026-12-12 `47c819e66` UI fix merged in).
+
+Next: move the pin to `#8139`'s merge commit when it lands; then a template's own page as a
+revision and the remaining control plane.
