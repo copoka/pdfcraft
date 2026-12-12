@@ -400,3 +400,28 @@ source allowed.
 Next: when #8139 lands, move the pin to its merge commit and wire `PresenceView::set_peers`/
 `set_sync` to a `PdfSession`; then the two whole-string properties move from compare-and-set to the
 `Texts` path, and the adoption wave (`contracts-3235-adoption-wave-20261212`) can share this shape.
+
+## Increment 1.9: the live presence feed (2026-12-12)
+
+`crates/collab-adapter/src/presence.rs` closes the feed half of increment 2: `PresenceView` takes
+its people from a joined `PdfSession`, not from a local seam. The contract's `Presence` is
+latest-wins per peer and kind and its payloads are opaque, so the app names the two kinds it
+draws: `pdf.page` (the page, a decimal string) and `craft_live::SELECTION` (JSON
+`{page, rects}`, view-space points). `PdfSession::room()` reads the relay's `snapshot` and
+assembles `Room { me, peers }` — the local participant from the join, everybody else folded from
+their kinds and ordered by identifier. `publish_page`/`publish_selection` write the same kinds;
+`None` clears a selection. A payload the app cannot read is dropped and the peer stays, so one
+client's version skew never empties the row.
+
+`crates/ui-egui/src/presence.rs` gains `PresenceView::sync_room` (identity and page from the
+join, role kept as the app granted it, peers and selections through `set_peers`, `Live` through
+`set_sync`) and `sync_failed` (the reason through `Error`). `pdfcraft-ui-egui` now depends on
+`pdfcraft-collab-adapter`; the adapter's only new transitive crate is `craft-live`, and the
+`craft-libs` pin is untouched. Single-user documents are unchanged: `PresenceView::single()` still
+draws nothing and `sync_room` returns before touching it.
+
+Gate on `agents`: `fmt --check` clean, `metadata --locked` OK (the lock gains one dependency
+line), `test -p pdfcraft-collab-adapter` 34 of 34, `clippy -p pdfcraft-collab-adapter
+--all-targets --no-deps -D warnings` green, `clippy -p pdfcraft-ui-egui --all-targets --no-deps
+-D warnings` green, and `cargo test -p pdfcraft-ui-egui --test it presence` 5 of 5. `#8139` is
+still `OPEN`, so the `bd573ed6` pin and the compare-and-set `Texts` path stay as recorded.

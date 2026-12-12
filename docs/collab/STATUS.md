@@ -6807,3 +6807,29 @@ passes with the new source. `.github` is untouched and `origin/main` is 0 behind
 Next: wire `PresenceView::set_peers`/`set_sync` to a `PdfSession` so the presence pane takes its
 feed from the contract; when #8139 lands, move the pin to its merge commit and let the two
 whole-string properties use the `Texts` path instead of compare-and-set.
+
+## The live presence feed (2026-12-12T06:40Z)
+
+`PresenceView` now takes its room from a joined session. `crates/collab-adapter/src/presence.rs`
+fixes the two app-chosen kinds (`pdf.page`, `craft_live::SELECTION` as `{page, rects}`),
+`PdfSession::room()` folds the relay's latest-wins `snapshot` into `Room { me, peers }` (the
+local peer from the join, peers ordered by id, its own entries skipped), and
+`publish_page`/`publish_selection` write them; an unreadable payload drops the value and keeps the
+peer. `crates/ui-egui/src/presence.rs` wires it in as `sync_room` (`set_peers` + `Live`, identity
+and page from the join, role left to the app) and `sync_failed` (`Error`); `pdfcraft-ui-egui` gains
+the `pdfcraft-collab-adapter` dependency, whose only new transitive crate is `craft-live`. The
+pin stays (`#8139` is `OPEN` as of this pass), so the compare-and-set `Texts` path is unchanged.
+Single-user documents are untouched: `PresenceView::single()` still draws nothing.
+
+Gate on `agents`: `fmt --all -- --check` clean, `metadata --locked` OK (one lock line),
+`test -p pdfcraft-collab-adapter` 34 of 34 (three new cases: the room feed with page/selection and
+latest-wins, a skew payload that keeps the peer, the selection payload round-trip),
+`clippy -p pdfcraft-collab-adapter --all-targets --no-deps -D warnings` green,
+`clippy -p pdfcraft-ui-egui --all-targets --no-deps -D warnings` green,
+`test -p pdfcraft-ui-egui --test it presence` 5 of 5 (two new: the feed fills the row, a failed
+read stops claiming `Live`). `origin/main` is 0 behind; the fork PR `copoka/pdfcraft#2` carries
+the same tree.
+
+Next: the app's transport calls `session.room()` on its own cadence and `publish_page` on a page
+turn; when `#8139` lands, move the pin to its merge commit and take the two whole-string
+properties to `Texts::apply`.
