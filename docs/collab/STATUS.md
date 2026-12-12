@@ -7126,3 +7126,34 @@ layers` 40 crates OK. `.github` and the `bd573ed6` pin are untouched; `origin/ma
 Next: move the pin when `#8139` lands; then the remaining control plane (the daemon's `CURRENT`/
 `journal.jsonl` store, the publication queue and the commit callback) from
 `feature/realtime-collaboration`.
+
+## Increment 1.20: control plane store and publication queue (2026-12-12)
+
+`crates/collab-adapter/src/store.rs` is the daemon's durable room state: `CURRENT` (`{version,
+epoch}`), `versions/<N>/file.pdf` (fsync + rename), `journal.jsonl` (one accepted `PdfChange` per
+line with actor and acceptance time, appended and synced before the room acknowledges it) and
+`CABINET` (`{version, etag, expected, sha256}`). `Store::replay` returns the base and the typed tail
+after it; a torn last line is dropped, a broken line elsewhere or a broken `CURRENT`/`CABINET`
+refuses the room instead of guessing; `write_base` replaces `CURRENT` after the base, and records
+at or below it are skipped even if the truncate never ran.
+
+`crates/collab-adapter/src/control.rs` is the publication half. `Control::commit` is the commit
+lock: writes the base, truncates the journal, queues the base snapshot; nothing leaves the process
+inside the lock, so the room keeps accepting changes. `Control::publish` runs the queue oldest
+first after the lock, so a newer base never overtakes the one whose answer was lost; a retryable
+failure keeps the base with the same `fileId:version:sha256` key, a `409` empties the queue and
+records the conflict (the base stays, the room stays dirty). `Control::open` rebuilds the queue from
+`CURRENT` vs `CABINET` — the restart/reconnect rule — and refuses to publish over a same-version
+copy whose digest is not ours. `CabinetLink::commit_at` names the base's own version, so a
+republished base carries the interrupted attempt's key.
+
+Tests: adapter 77/77 (reopen; torn tail, corrupt record and `CURRENT` refused; truncate; a base
+ahead of the cabinet republished after a restart; order — lost base first, superseded middle
+dropped; stale etag empties the queue; an external change refused before the base is written),
+organize 252/252, ui-egui it 1731/1731 (9 ignored). Gate on `agents`: fmt and `metadata --locked`
+clean, clippy `-D warnings` for the adapter and ui-egui, `cargo xtask layers` 40 crates OK; the
+`--lib` red is the known `open_worker` LibreOffice case. `.github` and the `bd573ed6` pin are
+untouched; the fork `ci.yml` dispatch still answers `422 Actions has been disabled`.
+
+Next: mount `Control` behind the daemon's room loop (the socket/host-bridge app is still on
+`feature/realtime-collaboration`) and move the pin when `#8139` lands (still OPEN, 2026-12-12).
