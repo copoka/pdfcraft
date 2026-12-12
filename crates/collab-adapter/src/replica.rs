@@ -18,10 +18,10 @@
 
 use std::sync::Arc;
 
-use craft_live::{Entry, Presence, Session as LiveSession, Texts};
+use craft_live::{Entry, Presence, Session as LiveSession, TextOp, Texts};
 use pdfcraft_engine::{Edit, FieldValue, FormFieldKind, NewAnnotation, Shape, Style};
 
-use crate::apply::{AdapterError, PdfAdapter, field_value};
+use crate::apply::{AdapterError, Applied, PdfAdapter, field_value};
 use crate::change::{Mark, PdfChange, StyleOverride};
 use crate::hub::{DocSchema, HubAdapter, PdfSession};
 use crate::schema::PdfSchema;
@@ -34,6 +34,17 @@ use crate::view::PdfView;
 pub struct Submitted {
     pub window: Edit,
     pub entries: Vec<Entry>,
+}
+
+/// The inverse of one locally submitted edit, as the room's undo runs it: a reverse change
+/// submitted as an ordinary operation, or the `Texts` operations that put a property back. Never
+/// a snapshot: the room's document is the authority, so an undo is a new edit that only touches
+/// what this participant changed.
+#[derive(Clone, Debug)]
+enum Inverse {
+    Change(PdfChange),
+    Batch(Vec<PdfChange>),
+    Text { target: TextTarget, ops: Vec<TextOp> },
 }
 
 /// The window's edit path when its document joined a room. `DocView` holds one as a trait object;
@@ -57,6 +68,16 @@ pub trait Replica {
     /// Read what the relay accepted after this replica's sequence (the in-process relay has no
     /// push channel) and return the window edits that show it.
     fn catch_up(&mut self) -> Result<Vec<Edit>, AdapterError>;
+
+    /// Whether this participant has an edit of its own to undo (a remote edit is never undone by
+    /// someone else's Undo).
+    fn can_undo(&self) -> bool;
+
+    /// Undo this participant's last edit as a new operation: an added comment is deleted, a
+    /// deleted one restored from its body, a whole-string property put back by its inverse
+    /// `Texts` operations, a page change reversed. Returns the window edits that show it; empty
+    /// when there is nothing of this participant's to undo.
+    fn undo(&mut self) -> Result<Vec<Edit>, AdapterError>;
 }
 
 /// One participant's replica: the joined session and the document it edits.
@@ -67,6 +88,9 @@ pub struct PdfReplica<H> {
     /// The window edits the join's tail produced: the app applies them on its first poll, so a
     /// late joiner starts from the room and shows what it replayed.
     pending: Vec<Edit>,
+    /// This participant's own submitted edits, newest last: the room's per-user undo. A remote
+    /// entry never enters it, so Undo never takes back someone else's change.
+    history: Vec<Inverse>,
 }
 
 impl<H: LiveSession + Presence + Texts> PdfReplica<H> {
@@ -74,7 +98,7 @@ impl<H: LiveSession + Presence + Texts> PdfReplica<H> {
     /// so a late joiner starts from the room and not from the file alone; the edits that show it
     /// wait for the window's first poll.
     pub fn new(session: PdfSession<H>, replica: PdfAdapter) -> Result<Self, AdapterError> {
-        let mut this = Self { session, replica, next_name: 0, pending: Vec::new() };
+        let mut this = Self { session, replica, next_name: 0, pending: Vec::new(), history: Vec::new() };
         let tail = this.session.tail().to_vec();
         for entry in &tail {
             if let Some(edit) = this.receive(entry)? {
@@ -156,16 +180,17 @@ impl<H: LiveSession + Presence + Texts> PdfReplica<H> {
                 Ok(PdfChange::Reply { name: name.clone(), parent, text: None, author: author.clone(), state: Some(*state) })
             }
             Edit::DeleteAnnotation { page, index } => Ok(PdfChange::DeleteAnnotation { name: Self::annotation_name(view, *page, *index)? }),
-            Edit::RotatePages { pages, degrees } if pages.len() == 1 => Ok(PdfChange::RotatePage { page: pages[0], degrees: *degrees }),
-            Edit::DeletePages { pages } if pages.len() == 1 => Ok(PdfChange::DeletePage { page: pages[0] }),
-            Edit::DuplicatePages { pages, at } if pages.len() == 1 => Ok(PdfChange::DuplicatePage { source: pages[0], at: *at }),
+            Edit::RotatePages { pages, degrees } if !pages.is_empty() => Ok(PdfChange::RotatePages { pages: pages.clone(), degrees: *degrees }),
+            Edit::DeletePages { pages } if !pages.is_empty() => Ok(PdfChange::DeletePages { pages: pages.clone() }),
+            Edit::DuplicatePages { pages, at } if !pages.is_empty() => Ok(PdfChange::DuplicatePages { pages: pages.clone(), at: *at }),
             other => Err(AdapterError::Unsupported(format!("the `{}` edit in a room", other.label()))),
         }
     }
 
     /// Publish a whole-string edit through `Texts`, apply the resolved value to this replica and
-    /// hand the window the write the relay now holds.
-    fn submit_text(&mut self, change: &PdfChange, view: &PdfView) -> Result<(Edit, Vec<Entry>), AdapterError> {
+    /// hand the window the write the relay now holds. The target and its inverse operations are
+    /// the per-user undo: a new submission of the inverse, never a reverted snapshot.
+    fn submit_text(&mut self, change: &PdfChange, view: &PdfView) -> Result<(Edit, Vec<Entry>, TextTarget, Vec<TextOp>), AdapterError> {
         let (target, from) = match change {
             PdfChange::SetAnnotationContents { name, .. } => {
                 (TextTarget::Annotation(name.clone()), view.annotation(name).and_then(|annotation| annotation.contents.clone()).unwrap_or_default())
@@ -195,7 +220,7 @@ impl<H: LiveSession + Presence + Texts> PdfReplica<H> {
                 Edit::SetFieldValue { name: name.clone(), value: field_value(field_kind(&field.kind)?, field.value.as_deref().unwrap_or("")) }
             }
         };
-        Ok((window, edit.entries))
+        Ok((window, edit.entries, target, edit.inverse))
     }
 
     /// The window edit that puts one model change into the document.
@@ -239,10 +264,10 @@ impl<H: LiveSession + Presence + Texts> PdfReplica<H> {
                 let field = view.field(name).ok_or_else(|| AdapterError::Conflict(format!("the field {name} is not in the replica")))?;
                 Ok(Edit::SetFieldValue { name: name.clone(), value: field_value(field_kind(&field.kind)?, value) })
             }
-            PdfChange::RotatePage { page, degrees } => Ok(Edit::RotatePages { pages: vec![*page], degrees: *degrees }),
-            PdfChange::DeletePage { page } => Ok(Edit::DeletePages { pages: vec![*page] }),
+            PdfChange::RotatePages { pages, degrees } => Ok(Edit::RotatePages { pages: pages.clone(), degrees: *degrees }),
+            PdfChange::DeletePages { pages } => Ok(Edit::DeletePages { pages: pages.clone() }),
             PdfChange::InsertPage { at, copy } => Ok(insert_edit(copy.clone(), *at)),
-            PdfChange::DuplicatePage { source, at } => Ok(Edit::DuplicatePages { pages: vec![*source], at: *at }),
+            PdfChange::DuplicatePages { pages, at } => Ok(Edit::DuplicatePages { pages: pages.clone(), at: *at }),
             PdfChange::RestorePage { at, page_copy: Some(copy), .. } => Ok(insert_edit(copy.clone(), *at)),
             PdfChange::RestorePage { page_copy: None, .. } => Err(AdapterError::Unsupported("a restored page outside a session replica".to_owned())),
             PdfChange::RestoreAnnotation { body: None, .. } => Err(AdapterError::Unsupported("a restored comment without its body".to_owned())),
@@ -263,16 +288,20 @@ impl<H: LiveSession + Presence + Texts> Replica for PdfReplica<H> {
         let view = self.replica.view();
         let change = self.change(edit, &view)?;
         if matches!(&change, PdfChange::SetAnnotationContents { .. } | PdfChange::SetFieldValue { .. }) {
-            let (window, entries) = self.submit_text(&change, &view)?;
+            let (window, entries, target, ops) = self.submit_text(&change, &view)?;
+            self.history.push(Inverse::Text { target, ops });
             return Ok(Submitted { window, entries });
         }
         let body = PdfSchema.body(&change)?;
         let sequence = self.session.submit(change.clone())?;
-        self.replica.apply(change.clone())?;
+        let applied = self.replica.apply(change.clone())?;
         let window = match &change {
             PdfChange::AddAnnotation { .. } => self.window_edit(&change, &view)?,
             _ => edit.clone(),
         };
+        if let Some(inverse) = inverse_of(&change, &applied) {
+            self.history.push(inverse);
+        }
         Ok(Submitted { window, entries: vec![Entry { sequence, body }] })
     }
 
@@ -314,11 +343,87 @@ impl<H: LiveSession + Presence + Texts> Replica for PdfReplica<H> {
         }
         Ok(edits)
     }
+
+    fn can_undo(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    fn undo(&mut self) -> Result<Vec<Edit>, AdapterError> {
+        let Some(inverse) = self.history.pop() else { return Ok(Vec::new()) };
+        match inverse {
+            Inverse::Change(change) => Ok(vec![self.publish_inverse(change)?]),
+            Inverse::Batch(changes) => changes.into_iter().map(|change| self.publish_inverse(change)).collect(),
+            Inverse::Text { target, ops } => {
+                // The inverse operations are a new submission: a concurrent write between the
+                // edit and its undo stays, and the property comes back only to the extent the
+                // inverse still applies (the branch's per-user undo).
+                let entries = self.session.undo_text(&target, &ops)?;
+                let mut edits = Vec::new();
+                for entry in &entries {
+                    if let Some(edit) = self.receive(entry)? {
+                        edits.push(edit);
+                    }
+                }
+                Ok(edits)
+            }
+        }
+    }
+}
+
+impl<H: LiveSession + Presence + Texts> PdfReplica<H> {
+    /// Submit an inverse as an ordinary change: the room sequences it, this replica applies it and
+    /// the window gets the edit that shows it. An undo enters no history (there is no room Redo).
+    fn publish_inverse(&mut self, change: PdfChange) -> Result<Edit, AdapterError> {
+        let view = self.replica.view();
+        let window = self.window_edit(&change, &view)?;
+        self.session.submit(change.clone())?;
+        self.replica.apply(change)?;
+        Ok(window)
+    }
+}
+
+/// The change that undoes one this participant submitted, when there is one: an add or a reply is
+/// deleted, a delete is restored from the body the room can broadcast, a rotation is rotated back,
+/// pages a delete removed come back at their positions, and what a page change inserted is
+/// deleted. A comment the file had before the session has no body here, so it has no undo.
+fn inverse_of(change: &PdfChange, applied: &Applied) -> Option<Inverse> {
+    Some(match change {
+        PdfChange::AddAnnotation { name, .. } | PdfChange::Reply { name, .. } => Inverse::Change(PdfChange::DeleteAnnotation { name: name.clone() }),
+        PdfChange::RestoreAnnotation { .. } => Inverse::Change(PdfChange::DeleteAnnotation { name: applied.name.clone()? }),
+        PdfChange::DeleteAnnotation { .. } => {
+            let body = applied.body.clone()?;
+            Inverse::Change(PdfChange::RestoreAnnotation { copy: None, body: Some(body) })
+        }
+        PdfChange::RotatePages { pages, degrees } => {
+            Inverse::Change(PdfChange::RotatePages { pages: pages.clone(), degrees: degrees.checked_neg()? })
+        }
+        PdfChange::DeletePages { .. } => {
+            if applied.page_copies.is_empty() {
+                return None;
+            }
+            let mut pages: Vec<(usize, Vec<u8>)> = applied.page_copies.clone();
+            pages.sort_by_key(|(at, _)| *at);
+            Inverse::Batch(pages.into_iter().map(|(at, bytes)| PdfChange::RestorePage { at, copy: None, page_copy: Some(bytes) }).collect())
+        }
+        PdfChange::InsertPage { at, .. } => Inverse::Change(PdfChange::DeletePages { pages: vec![*at] }),
+        PdfChange::DuplicatePages { pages, at } => {
+            let mut order = pages.clone();
+            order.sort_unstable();
+            order.dedup();
+            let last = *order.last()?;
+            let start = at.unwrap_or(last.saturating_add(1));
+            Inverse::Change(PdfChange::DeletePages { pages: (start..start.saturating_add(order.len())).collect() })
+        }
+        PdfChange::RestorePage { at, .. } => Inverse::Change(PdfChange::DeletePages { pages: vec![*at] }),
+        PdfChange::SetAnnotationContents { .. } | PdfChange::SetFieldValue { .. } => return None,
+    })
 }
 
 /// A comment as the room adds it, with the `/NM` the author chose.
 fn add_change(new: &NewAnnotation, name: &str) -> Result<PdfChange, AdapterError> {
     let mark = mark_of(&new.shape)?;
+    // A local mark must fail the same bounds a body read from the wire fails.
+    mark.check()?;
     let style = style_of(&new.shape, &new.style)?;
     Ok(PdfChange::AddAnnotation { name: name.to_owned(), page: new.page, mark, style, contents: new.contents.clone(), author: new.author.clone() })
 }
@@ -337,6 +442,9 @@ fn mark_of(shape: &Shape) -> Result<Mark, AdapterError> {
         Shape::TextMarkup { kind, quads } => Ok(Mark::TextMarkup { markup: *kind, quads: quads.clone() }),
         Shape::Rectangle { rect } => Ok(Mark::Rectangle { rect: *rect }),
         Shape::Oval { rect } => Ok(Mark::Oval { rect: *rect }),
+        Shape::Line { from, to, start, end } => Ok(Mark::Line { from: *from, to: *to, start: *start, end: *end }),
+        Shape::Ink { strokes } => Ok(Mark::Ink { strokes: strokes.clone() }),
+        Shape::Stamp { rect, stamp, by } => Ok(Mark::Stamp { rect: *rect, stamp: *stamp, by: by.clone() }),
         _ => Err(AdapterError::Unsupported("a comment of this shape".to_owned())),
     }
 }

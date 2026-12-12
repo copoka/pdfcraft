@@ -10,7 +10,7 @@
 //! A `Texts` change is a whole string: `annotation.set_contents` and `field.set_value`. A change
 //! the projection cannot represent is refused here, before the document changes.
 
-use pdfcraft_engine::{Markup, NoteIcon, ReviewState, Shape, Style};
+use pdfcraft_engine::{LineEnding, Markup, NoteIcon, ReviewState, Shape, StampKind, Style};
 use serde_json::{Map, Value, json};
 
 use crate::apply::AdapterError;
@@ -27,10 +27,37 @@ pub enum ChangeClass {
 /// The shape of a new comment, as the branch's `ShapeWire` tags it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mark {
-    Note { at: [f64; 2], icon: NoteIcon },
-    TextMarkup { markup: Markup, quads: Vec<[f64; 8]> },
-    Rectangle { rect: [f64; 4] },
-    Oval { rect: [f64; 4] },
+    Note {
+        at: [f64; 2],
+        icon: NoteIcon,
+    },
+    TextMarkup {
+        markup: Markup,
+        quads: Vec<[f64; 8]>,
+    },
+    Rectangle {
+        rect: [f64; 4],
+    },
+    Oval {
+        rect: [f64; 4],
+    },
+    /// A line, with its `/LE` endings (increment 1.16).
+    Line {
+        from: [f64; 2],
+        to: [f64; 2],
+        start: LineEnding,
+        end: LineEnding,
+    },
+    /// Freehand strokes, the Draw tool's ink (increment 1.16).
+    Ink {
+        strokes: Vec<Vec<[f64; 2]>>,
+    },
+    /// A rubber stamp from the palette, with a dynamic stamp's `by` line (increment 1.16).
+    Stamp {
+        rect: [f64; 4],
+        stamp: StampKind,
+        by: Option<String>,
+    },
 }
 
 impl Mark {
@@ -41,6 +68,24 @@ impl Mark {
             Self::TextMarkup { markup, quads } => Shape::TextMarkup { kind: *markup, quads: quads.clone() },
             Self::Rectangle { rect } => Shape::Rectangle { rect: *rect },
             Self::Oval { rect } => Shape::Oval { rect: *rect },
+            Self::Line { from, to, start, end } => Shape::Line { from: *from, to: *to, start: *start, end: *end },
+            Self::Ink { strokes } => Shape::Ink { strokes: strokes.clone() },
+            Self::Stamp { rect, stamp, by } => Shape::Stamp { rect: *rect, stamp: *stamp, by: by.clone() },
+        }
+    }
+
+    /// Refuse a mark over the model's bounds before it reaches the wire: the reader of a body
+    /// enforces the same limits, and a local mark must fail here so every replica refuses alike.
+    pub fn check(&self) -> Result<(), AdapterError> {
+        match self {
+            Self::TextMarkup { quads, .. } => PdfSchema::check_count(Kind::Annotation, Property::Quads, quads.len()),
+            Self::Ink { strokes } => {
+                PdfSchema::check_count(Kind::Annotation, Property::Strokes, strokes.len())?;
+                let points: usize = strokes.iter().map(Vec::len).sum();
+                PdfSchema::check_count(Kind::Annotation, Property::Points, points)
+            }
+            Self::Stamp { by: Some(by), .. } => PdfSchema::check_bytes(Kind::Annotation, Property::StampText, by),
+            _ => Ok(()),
         }
     }
 }
@@ -87,14 +132,14 @@ pub enum PdfChange {
     RestoreAnnotation { copy: Option<String>, body: Option<Value> },
     /// A form field's value, whole: the resolved write the `Texts` path puts back into a replica.
     SetFieldValue { name: String, value: String },
-    /// A page's rotation.
-    RotatePage { page: usize, degrees: i64 },
-    /// Delete one page; the accepted change keeps a copy for the undo.
-    DeletePage { page: usize },
+    /// The rotation of one or more pages, one ordered change.
+    RotatePages { pages: Vec<usize>, degrees: i64 },
+    /// Delete pages; the accepted change keeps a copy of each for the undo.
+    DeletePages { pages: Vec<usize> },
     /// Insert a one-page copy at `at` (the page count appends).
     InsertPage { at: usize, copy: Vec<u8> },
-    /// Insert a copy of `source` at `at`, or right after it.
-    DuplicatePage { source: usize, at: Option<usize> },
+    /// Insert copies of `pages` at `at`, or right after the last of them.
+    DuplicatePages { pages: Vec<usize>, at: Option<usize> },
     /// Put a deleted page back: by the server's token, or with the bytes the room broadcast.
     RestorePage { at: usize, copy: Option<String>, page_copy: Option<Vec<u8>> },
 }
@@ -109,10 +154,10 @@ impl PdfChange {
             Self::DeleteAnnotation { .. } => "annotation.delete",
             Self::RestoreAnnotation { .. } => "annotation.restore",
             Self::SetFieldValue { .. } => "field.set_value",
-            Self::RotatePage { .. } => "page.rotate",
-            Self::DeletePage { .. } => "page.delete",
+            Self::RotatePages { .. } => "page.rotate",
+            Self::DeletePages { .. } => "page.delete",
             Self::InsertPage { .. } => "page.insert",
-            Self::DuplicatePage { .. } => "page.duplicate",
+            Self::DuplicatePages { .. } => "page.duplicate",
             Self::RestorePage { .. } => "page.restore",
         }
     }
@@ -126,9 +171,11 @@ impl PdfChange {
             | Self::DeleteAnnotation { .. }
             | Self::RestoreAnnotation { .. }
             | Self::SetFieldValue { .. } => ChangeClass::Merge,
-            Self::RotatePage { .. } | Self::DeletePage { .. } | Self::InsertPage { .. } | Self::DuplicatePage { .. } | Self::RestorePage { .. } => {
-                ChangeClass::Structural
-            }
+            Self::RotatePages { .. }
+            | Self::DeletePages { .. }
+            | Self::InsertPage { .. }
+            | Self::DuplicatePages { .. }
+            | Self::RestorePage { .. } => ChangeClass::Structural,
         }
     }
 
@@ -193,10 +240,10 @@ impl PdfChange {
                 (None, None) => json!({"action": self.action()}),
             },
             Self::SetFieldValue { name, value } => json!({"action": self.action(), "name": name, "value": value}),
-            Self::RotatePage { page, degrees } => json!({"action": self.action(), "page": page, "degrees": degrees}),
-            Self::DeletePage { page } => json!({"action": self.action(), "page": page}),
+            Self::RotatePages { pages, degrees } => json!({"action": self.action(), "pages": pages, "degrees": degrees}),
+            Self::DeletePages { pages } => json!({"action": self.action(), "pages": pages}),
             Self::InsertPage { at, copy } => json!({"action": self.action(), "at": at, "bytes": base64_encode(copy)}),
-            Self::DuplicatePage { source, at } => json!({"action": self.action(), "source": source, "at": at}),
+            Self::DuplicatePages { pages, at } => json!({"action": self.action(), "pages": pages, "at": at}),
             Self::RestorePage { at, copy, page_copy } => match page_copy {
                 Some(bytes) => json!({"action": self.action(), "at": at, "bytes": base64_encode(bytes)}),
                 None => json!({"action": self.action(), "at": at, "copy": copy}),
@@ -249,15 +296,15 @@ fn restore_from(value: &Value) -> Result<PdfChange, AdapterError> {
 
 fn page_from(action: &str, value: &Value) -> Result<PdfChange, AdapterError> {
     Ok(match action {
-        "page.rotate" => PdfChange::RotatePage {
-            page: index(value, "page")?,
+        "page.rotate" => PdfChange::RotatePages {
+            pages: pages_field(value)?,
             degrees: value.get("degrees").and_then(Value::as_i64).ok_or(AdapterError::Missing("degrees"))?,
         },
-        "page.delete" => PdfChange::DeletePage { page: index(value, "page")? },
+        "page.delete" => PdfChange::DeletePages { pages: pages_field(value)? },
         "page.insert" => PdfChange::InsertPage { at: index(value, "at")?, copy: page_copy_field(value)? },
         "page.duplicate" => {
             let at = value.get("at").filter(|at| !at.is_null()).map(|_| index(value, "at")).transpose()?;
-            PdfChange::DuplicatePage { source: index(value, "source")?, at }
+            PdfChange::DuplicatePages { pages: pages_field(value)?, at }
         }
         _ => {
             let page_copy = value.get("bytes").map(|_| page_copy_field(value)).transpose()?;
@@ -268,6 +315,24 @@ fn page_from(action: &str, value: &Value) -> Result<PdfChange, AdapterError> {
             PdfChange::RestorePage { at: index(value, "at")?, copy, page_copy }
         }
     })
+}
+
+/// The pages a structural change addresses: the increment 1.16 `pages` array, or the one page the
+/// earlier wire named (`page` for a rotation or a delete, `source` for a duplicate).
+fn pages_field(value: &Value) -> Result<Vec<usize>, AdapterError> {
+    if let Some(entries) = value.get("pages") {
+        let entries = entries.as_array().ok_or(AdapterError::Type("pages"))?;
+        if entries.is_empty() {
+            return Err(AdapterError::Invalid("`pages` is empty".into()));
+        }
+        let mut pages = Vec::with_capacity(entries.len());
+        for entry in entries {
+            pages.push(entry.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(AdapterError::Type("pages"))?);
+        }
+        return Ok(pages);
+    }
+    let single = value.get("page").or_else(|| value.get("source")).ok_or(AdapterError::Missing("pages"))?;
+    single.as_u64().and_then(|n| usize::try_from(n).ok()).map(|page| vec![page]).ok_or(AdapterError::Type("pages"))
 }
 
 fn index(value: &Value, key: &'static str) -> Result<usize, AdapterError> {
@@ -333,8 +398,50 @@ fn mark_from(shape: &Value) -> Result<Mark, AdapterError> {
         }
         "rectangle" => Ok(Mark::Rectangle { rect: number_array::<4>(shape, "rect")? }),
         "oval" => Ok(Mark::Oval { rect: number_array::<4>(shape, "rect")? }),
+        "line" => Ok(Mark::Line {
+            from: number_array::<2>(shape, "from")?,
+            to: number_array::<2>(shape, "to")?,
+            start: line_ending(shape, "start")?,
+            end: line_ending(shape, "end")?,
+        }),
+        "ink" => Ok(Mark::Ink { strokes: strokes_from(shape)? }),
+        "stamp" => {
+            let name = required(shape, "stamp")?.as_str().ok_or(AdapterError::Type("stamp"))?;
+            let stamp = StampKind::from_name(name.as_bytes()).ok_or_else(|| AdapterError::Unsupported(format!("the stamp `{name}`")))?;
+            let by = match shape.get("by").filter(|by| !by.is_null()) {
+                None => None,
+                Some(_) => Some(bounded_text(shape, "by", Kind::Annotation, Property::StampText)?),
+            };
+            Ok(Mark::Stamp { rect: number_array::<4>(shape, "rect")?, stamp, by })
+        }
         other => Err(AdapterError::Unsupported(format!("the annotation shape `{other}`"))),
     }
+}
+
+/// A line ending by its `/LE` name (`None`, `OpenArrow`, …), as the engine writes it.
+fn line_ending(shape: &Value, key: &'static str) -> Result<LineEnding, AdapterError> {
+    let name = string_field(shape, key)?;
+    LineEnding::parse(&name).ok_or_else(|| AdapterError::Invalid(format!("unknown line ending `{name}`")))
+}
+
+/// Freehand strokes: a bounded list of point lists, each point two finite numbers.
+fn strokes_from(shape: &Value) -> Result<Vec<Vec<[f64; 2]>>, AdapterError> {
+    let entries = required(shape, "strokes")?.as_array().ok_or(AdapterError::Type("strokes"))?;
+    PdfSchema::check_count(Kind::Annotation, Property::Strokes, entries.len())?;
+    let mut points = 0usize;
+    let mut strokes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let points_in = entry.as_array().ok_or(AdapterError::Type("strokes"))?;
+        points = points.saturating_add(points_in.len());
+        let mut stroke = Vec::with_capacity(points_in.len());
+        for pair in points_in {
+            let numbers = pair.as_array().filter(|numbers| numbers.len() == 2).ok_or(AdapterError::Type("strokes"))?;
+            stroke.push([finite(&numbers[0], "strokes")?, finite(&numbers[1], "strokes")?]);
+        }
+        strokes.push(stroke);
+    }
+    PdfSchema::check_count(Kind::Annotation, Property::Points, points)?;
+    Ok(strokes)
 }
 
 fn quads_from(shape: &Value) -> Result<Vec<[f64; 8]>, AdapterError> {
@@ -445,6 +552,15 @@ fn mark_to_value(mark: &Mark) -> Value {
         Mark::TextMarkup { markup, quads } => json!({"kind": "text_markup", "markup": markup_name(*markup), "quads": quads}),
         Mark::Rectangle { rect } => json!({"kind": "rectangle", "rect": rect}),
         Mark::Oval { rect } => json!({"kind": "oval", "rect": rect}),
+        Mark::Line { from, to, start, end } => json!({"kind": "line", "from": from, "to": to, "start": start.name(), "end": end.name()}),
+        Mark::Ink { strokes } => json!({"kind": "ink", "strokes": strokes}),
+        Mark::Stamp { rect, stamp, by } => {
+            let mut shape = json!({"kind": "stamp", "rect": rect, "stamp": stamp.name()});
+            if let Some(by) = by {
+                shape["by"] = json!(by);
+            }
+            shape
+        }
     }
 }
 
@@ -569,6 +685,42 @@ mod tests {
                 "annotation.add",
                 Merge,
             ),
+            (
+                PdfChange::AddAnnotation {
+                    name: "ada-line".into(),
+                    page: 0,
+                    mark: Mark::Line { from: [10.0, 10.0], to: [90.0, 90.0], start: LineEnding::None, end: LineEnding::OpenArrow },
+                    style: StyleOverride { color: Some([0.89, 0.13, 0.13]), opacity: Some(1.0), width: Some(2.0) },
+                    contents: "an arrow".into(),
+                    author: "ada".into(),
+                },
+                "annotation.add",
+                Merge,
+            ),
+            (
+                PdfChange::AddAnnotation {
+                    name: "ada-ink".into(),
+                    page: 0,
+                    mark: Mark::Ink { strokes: vec![vec![[10.0, 10.0], [20.0, 30.0]], vec![[40.0, 40.0]]] },
+                    style: StyleOverride::default(),
+                    contents: "drawn".into(),
+                    author: "ada".into(),
+                },
+                "annotation.add",
+                Merge,
+            ),
+            (
+                PdfChange::AddAnnotation {
+                    name: "ada-stamp".into(),
+                    page: 0,
+                    mark: Mark::Stamp { rect: [20.0, 20.0, 120.0, 50.0], stamp: pdfcraft_engine::StampKind::Approved, by: Some("Ada".into()) },
+                    style: StyleOverride::default(),
+                    contents: "approved".into(),
+                    author: "ada".into(),
+                },
+                "annotation.add",
+                Merge,
+            ),
             (PdfChange::SetAnnotationContents { name: "ada-1".into(), text: "hi".into() }, "annotation.set_contents", Merge),
             (
                 PdfChange::Reply { name: "bo-1".into(), parent: "ada-1".into(), text: Some("agreed".into()), author: "bo".into(), state: None },
@@ -589,10 +741,10 @@ mod tests {
             (PdfChange::DeleteAnnotation { name: "ada-1".into() }, "annotation.delete", Merge),
             (PdfChange::RestoreAnnotation { copy: Some("c1".into()), body: None }, "annotation.restore", Merge),
             (PdfChange::SetFieldValue { name: "name".into(), value: "Ada".into() }, "field.set_value", Merge),
-            (PdfChange::RotatePage { page: 0, degrees: 90 }, "page.rotate", Structural),
-            (PdfChange::DeletePage { page: 1 }, "page.delete", Structural),
+            (PdfChange::RotatePages { pages: vec![0], degrees: 90 }, "page.rotate", Structural),
+            (PdfChange::DeletePages { pages: vec![1] }, "page.delete", Structural),
             (PdfChange::InsertPage { at: 0, copy: pdf_copy() }, "page.insert", Structural),
-            (PdfChange::DuplicatePage { source: 0, at: Some(1) }, "page.duplicate", Structural),
+            (PdfChange::DuplicatePages { pages: vec![0], at: Some(1) }, "page.duplicate", Structural),
             (PdfChange::RestorePage { at: 1, copy: None, page_copy: Some(pdf_copy()) }, "page.restore", Structural),
         ]
     }
@@ -613,11 +765,13 @@ mod tests {
     fn a_change_outside_the_projection_is_refused_by_name() {
         let text = json!({"action": "page.text.set", "page": 0, "text": "x"});
         assert!(matches!(PdfChange::from_value(&text), Err(AdapterError::Unsupported(action)) if action.contains("page.text.set")));
-        let stamp = json!({
+        // Once outside the projection, still outside in increment 1.16: a text box, a custom
+        // stamp (its picture is an object reference no replica holds) and a fill property.
+        let text_box = json!({
             "action": "annotation.add", "nm": "s-1", "page": 0,
-            "shape": {"kind": "stamp", "rect": [0, 0, 10, 10]}, "contents": "", "author": "ada"
+            "shape": {"kind": "text_box", "rect": [0, 0, 10, 10], "font_size": 12}, "contents": "", "author": "ada"
         });
-        assert!(matches!(PdfChange::from_value(&stamp), Err(AdapterError::Unsupported(_))));
+        assert!(matches!(PdfChange::from_value(&text_box), Err(AdapterError::Unsupported(_))));
         let style = json!({
             "action": "annotation.add", "nm": "s-1", "page": 0,
             "shape": {"kind": "note", "at": [1, 2]}, "style": {"fill": [1, 1, 1]},

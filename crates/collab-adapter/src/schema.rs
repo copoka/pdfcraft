@@ -47,6 +47,16 @@ pub const MAX_LINKS_PER_PAGE: usize = 1024;
 /// Quadrilaterals one text-markup comment may carry.
 pub const MAX_QUADS: usize = 4096;
 
+/// Strokes one ink or freehand comment may carry.
+pub const MAX_INK_STROKES: usize = 1024;
+
+/// Points an ink comment may carry in total, across its strokes: one drawing stays under the
+/// frame budget with its geometry.
+pub const MAX_INK_POINTS: usize = 65_536;
+
+/// The second line of a dynamic stamp (`by`), the stamp's "By …".
+pub const MAX_STAMP_TEXT_BYTES: usize = 256;
+
 /// One page as a structural operation carries it: RFC §16's blob gap. A larger page has no
 /// channel and is refused, never truncated.
 pub const MAX_PAGE_COPY_BYTES: usize = 160 * 1024;
@@ -109,6 +119,12 @@ pub enum Property {
     PageCopy,
     /// Comment quadrilaterals on one comment.
     Quads,
+    /// Strokes one ink comment carries.
+    Strokes,
+    /// Points one ink comment carries, across its strokes.
+    Points,
+    /// A dynamic stamp's second line.
+    StampText,
     /// Links on one page.
     Links,
     /// Page-label ranges in the document.
@@ -157,6 +173,9 @@ impl PdfSchema {
         Bound { kind: Kind::Annotation, property: Property::Contents, unit: Unit::Bytes, max: MAX_COMMENT_TEXT_BYTES },
         Bound { kind: Kind::Annotation, property: Property::Author, unit: Unit::Bytes, max: MAX_AUTHOR_BYTES },
         Bound { kind: Kind::Annotation, property: Property::Quads, unit: Unit::Count, max: MAX_QUADS },
+        Bound { kind: Kind::Annotation, property: Property::Strokes, unit: Unit::Count, max: MAX_INK_STROKES },
+        Bound { kind: Kind::Annotation, property: Property::Points, unit: Unit::Count, max: MAX_INK_POINTS },
+        Bound { kind: Kind::Annotation, property: Property::StampText, unit: Unit::Bytes, max: MAX_STAMP_TEXT_BYTES },
         Bound { kind: Kind::Field, property: Property::Name, unit: Unit::Bytes, max: MAX_FIELD_NAME_BYTES },
         Bound { kind: Kind::Field, property: Property::Value, unit: Unit::Bytes, max: MAX_FIELD_VALUE_BYTES },
         Bound { kind: Kind::OutlineItem, property: Property::Title, unit: Unit::Bytes, max: MAX_OUTLINE_TITLE_BYTES },
@@ -221,6 +240,9 @@ pub const fn describe(property: Property) -> &'static str {
         Property::Prefix => "page-label prefix",
         Property::PageCopy => "page copy",
         Property::Quads => "quadrilaterals",
+        Property::Strokes => "strokes",
+        Property::Points => "stroke points",
+        Property::StampText => "stamp text",
         Property::Links => "links",
         Property::Ranges => "page-label ranges",
         Property::Depth => "bookmark depth",

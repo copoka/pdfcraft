@@ -414,6 +414,33 @@ impl PdfCraftApp {
         if !self.close_text_editors(ctx, i, id) {
             return;
         }
+        // A document whose edit path joined the room undoes its own last edit as a new operation:
+        // the room's document is the authority, so there is no local snapshot to replay and
+        // another participant's edit is never taken back by this Undo.
+        if undo && self.views.get(i).is_some_and(|view| view.replica.as_ref().is_some_and(|replica| replica.can_undo())) {
+            let undone = match self.views.get_mut(i).and_then(|view| view.replica.as_mut()) {
+                Some(replica) => replica.undo(),
+                None => return,
+            };
+            match undone {
+                Ok(edits) if !edits.is_empty() => {
+                    let label = edits.last().map(|edit| edit.label());
+                    for edit in edits {
+                        self.apply_remote_edit(ctx, i, edit);
+                    }
+                    if let Some(view) = self.views.get_mut(i) {
+                        view.session.comments.history_stepped();
+                    }
+                    if let Some(label) = label {
+                        let label = crate::i18n::edit_label(&label);
+                        self.notify_fmt("Undid {label}", &[("label", &label)]);
+                    }
+                }
+                Ok(_) => self.notify_error(pdfcraft_engine::EditError::NothingToUndo),
+                Err(error) => self.notify_error(error),
+            }
+            return;
+        }
         let target_image = self.views.get(i).and_then(|v| v.session.image_selection.as_ref()).and_then(|s| {
             let doc = self.session.get(id)?;
             let images = doc.page_images(s.page);

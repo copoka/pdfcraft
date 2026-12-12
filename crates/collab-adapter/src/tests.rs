@@ -145,7 +145,7 @@ fn three_clients_converge_and_a_late_joiner_catches_up() {
     assert!(matches!(viewer.submit(Access::View, forbidden), Err(AdapterError::Forbidden)));
 
     // The editor rotates the page; the change is structural, and everyone follows.
-    let rotate = PdfChange::RotatePage { page: 0, degrees: 90 };
+    let rotate = PdfChange::RotatePages { pages: vec![0], degrees: 90 };
     editor.submit(Access::Edit, rotate.clone()).expect("an editor may rotate");
     commenter.apply(rotate.clone()).expect("the accepted rotation");
     viewer.apply(rotate).expect("the accepted rotation");
@@ -155,7 +155,7 @@ fn three_clients_converge_and_a_late_joiner_catches_up() {
 
     // A late joiner starts from the original file and replays the accepted changes.
     let mut late = open(1);
-    for change in [note("ada-1", "hello", "ada"), reply_change(), PdfChange::RotatePage { page: 0, degrees: 90 }] {
+    for change in [note("ada-1", "hello", "ada"), reply_change(), PdfChange::RotatePages { pages: vec![0], degrees: 90 }] {
         late.apply(change).expect("the journal replays");
     }
     assert_eq!(names(&late), vec!["ada-1".to_owned(), "bo-1".to_owned()]);
@@ -238,7 +238,7 @@ fn two_clients_undo_a_deleted_comment_and_a_deleted_page() {
     }
 
     // The same for a page: the copy the delete kept puts it back on both replicas.
-    let delete = PdfChange::DeletePage { page: 1 };
+    let delete = PdfChange::DeletePages { pages: vec![1] };
     let applied = ada.submit(Access::Edit, delete.clone()).expect("the page delete");
     bo.apply(delete).expect("the accepted page delete");
     for adapter in [&ada, &bo] {
@@ -273,7 +273,7 @@ fn two_clients_insert_and_duplicate_a_page_and_converge() {
     }
 
     // The undo of the insert is a delete of the page it put there.
-    let undo = PdfChange::DeletePage { page: 0 };
+    let undo = PdfChange::DeletePages { pages: vec![0] };
     ada.submit(Access::Edit, undo.clone()).expect("the insert's undo");
     bo.apply(undo).expect("the accepted delete");
     for adapter in [&ada, &bo] {
@@ -281,7 +281,7 @@ fn two_clients_insert_and_duplicate_a_page_and_converge() {
     }
 
     // Duplicate page 0 right after itself.
-    let duplicate = PdfChange::DuplicatePage { source: 0, at: Some(1) };
+    let duplicate = PdfChange::DuplicatePages { pages: vec![0], at: Some(1) };
     ada.submit(Access::Edit, duplicate.clone()).expect("the duplicate");
     bo.apply(duplicate).expect("the accepted duplicate");
     for adapter in [&ada, &bo] {
@@ -324,12 +324,19 @@ fn an_unsupported_edit_is_refused_before_the_document_changes() {
     assert!(matches!(PdfChange::from_value(&text), Err(AdapterError::Unsupported(_))));
 
     // A shape the projection cannot carry is refused too, and nothing changes.
-    let stamp = serde_json::json!({
+    let text_box = serde_json::json!({
         "action": "annotation.add", "nm": "s-1", "page": 0,
-        "shape": {"kind": "stamp", "rect": [0, 0, 10, 10]},
+        "shape": {"kind": "text_box", "rect": [0, 0, 10, 10], "font_size": 12},
         "contents": "", "author": "ada"
     });
-    assert!(matches!(PdfChange::from_value(&stamp), Err(AdapterError::Unsupported(_))));
+    assert!(matches!(PdfChange::from_value(&text_box), Err(AdapterError::Unsupported(_))));
+    // A stamp outside the palette is refused by name, as the branch names it.
+    let unknown_stamp = serde_json::json!({
+        "action": "annotation.add", "nm": "s-2", "page": 0,
+        "shape": {"kind": "stamp", "rect": [0, 0, 10, 10], "stamp": "Freeform"},
+        "contents": "", "author": "ada"
+    });
+    assert!(matches!(PdfChange::from_value(&unknown_stamp), Err(AdapterError::Unsupported(_))));
     assert_eq!(adapter.view(), before);
     assert_eq!(adapter.page_count(), 1);
 }
@@ -497,9 +504,9 @@ fn a_commenter_annotates_and_a_viewer_reads_only() {
     // A commenter may not rotate, delete or duplicate a page, nor write a form value; every
     // refusal happens before the replica changes.
     for change in [
-        PdfChange::RotatePage { page: 0, degrees: 90 },
-        PdfChange::DeletePage { page: 1 },
-        PdfChange::DuplicatePage { source: 0, at: None },
+        PdfChange::RotatePages { pages: vec![0], degrees: 90 },
+        PdfChange::DeletePages { pages: vec![1] },
+        PdfChange::DuplicatePages { pages: vec![0], at: None },
         PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned() },
     ] {
         let before = commenter.view();
@@ -534,7 +541,7 @@ fn a_large_document_edits_and_commits() {
     // Comments at both ends and a rotation in the middle: every page stays addressable.
     ada.submit(Access::Edit, note_on("ada-first", 0, "cover", "ada")).expect("a comment on page 0");
     ada.submit(Access::Edit, note_on("ada-last", PAGES - 1, "back cover", "ada")).expect("a comment on the last page");
-    ada.submit(Access::Edit, PdfChange::RotatePage { page: PAGES / 2, degrees: 180 }).expect("a rotation");
+    ada.submit(Access::Edit, PdfChange::RotatePages { pages: vec![PAGES / 2], degrees: 180 }).expect("a rotation");
 
     // A commenter's change on the last page reaches a second replica.
     let tail = note_on("bo-last", PAGES - 1, "seen", "bo");
@@ -776,12 +783,12 @@ fn three_clients_follow_ordered_structural_changes_while_they_comment() {
 
     // The room orders three structural changes by three different participants: a rotation, a
     // delete of a page that carries a comment, and an insert of a whole page from another file.
-    let rotate = PdfChange::RotatePage { page: 0, degrees: 90 };
+    let rotate = PdfChange::RotatePages { pages: vec![0], degrees: 90 };
     ada.submit(Access::Edit, rotate.clone()).expect("ada rotates page 0");
     bo.apply(rotate.clone()).expect("the accepted rotation");
     cy.apply(rotate).expect("the accepted rotation");
 
-    let delete = PdfChange::DeletePage { page: 1 };
+    let delete = PdfChange::DeletePages { pages: vec![1] };
     bo.submit(Access::Edit, delete.clone()).expect("bo deletes his own page");
     ada.apply(delete.clone()).expect("the accepted delete");
     cy.apply(delete).expect("the accepted delete");
@@ -842,7 +849,7 @@ fn two_clients_converge_through_the_contract_session() {
     assert_eq!(first, Sequence(1));
     replica.apply(add).expect("the author applies its accepted change");
 
-    let rotate = PdfChange::RotatePage { page: 0, degrees: 90 };
+    let rotate = PdfChange::RotatePages { pages: vec![0], degrees: 90 };
     let second = author.submit(rotate.clone()).expect("the session sequences the rotation");
     assert_eq!(second, Sequence(2));
     replica.apply(rotate).expect("the accepted rotation");
@@ -868,9 +875,9 @@ fn the_page_tree_scope_serialises_structural_changes() {
 
     // The first client holds the tree; the second's ordered change is refused, not queued.
     hub.acquire(&document, ada.session(), &scope, 30_000).expect("the page tree is locked");
-    assert!(matches!(bo.submit(PdfChange::RotatePage { page: 0, degrees: 90 }), Err(AdapterError::Conflict(_))));
+    assert!(matches!(bo.submit(PdfChange::RotatePages { pages: vec![0], degrees: 90 }), Err(AdapterError::Conflict(_))));
     hub.release(&document, ada.session(), &scope).expect("the tree is released");
-    bo.submit(PdfChange::RotatePage { page: 0, degrees: 90 }).expect("the ordered change goes once the tree is free");
+    bo.submit(PdfChange::RotatePages { pages: vec![0], degrees: 90 }).expect("the ordered change goes once the tree is free");
 }
 
 #[test]
@@ -889,7 +896,7 @@ fn roles_are_enforced_before_the_session_accepts_a_change() {
     // A commenter may comment but not restructure or fill a form.
     let mut commenter = live_session(&hub, Access::Comment, "bo", Join::New);
     commenter.submit(note("bo-1", "agreed", "bo")).expect("a commenter may comment");
-    assert!(matches!(commenter.submit(PdfChange::RotatePage { page: 0, degrees: 90 }), Err(AdapterError::Forbidden)));
+    assert!(matches!(commenter.submit(PdfChange::RotatePages { pages: vec![0], degrees: 90 }), Err(AdapterError::Forbidden)));
     assert!(matches!(commenter.submit(PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned() }), Err(AdapterError::Forbidden)));
 }
 
@@ -994,7 +1001,7 @@ fn every_change_round_trips_through_the_contract_body() {
         note("ada-1", "hello", "ada"),
         PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "hello".to_owned() },
         PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned() },
-        PdfChange::RotatePage { page: 0, degrees: 90 },
+        PdfChange::RotatePages { pages: vec![0], degrees: 90 },
         PdfChange::InsertPage { at: 1, copy: b"%PDF-1.7\n".to_vec() },
         PdfChange::DeleteAnnotation { name: "ada-1".to_owned() },
     ];
@@ -1150,7 +1157,7 @@ fn the_role_rule_covers_merge_class_and_structural_changes() {
     let annotation = note("bo-1", "agreed", "bo");
     let delete = PdfChange::DeleteAnnotation { name: "bo-1".to_owned() };
     let field = PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned() };
-    let rotate = PdfChange::RotatePage { page: 0, degrees: 90 };
+    let rotate = PdfChange::RotatePages { pages: vec![0], degrees: 90 };
     let body = TextTarget::Annotation("bo-1".to_owned());
     let value = TextTarget::Field("name".to_owned());
 
@@ -1178,7 +1185,7 @@ fn a_refused_structural_change_never_reaches_the_relay() {
     let hub = Arc::new(MockHub::new());
     let mut commenter = live_session(&hub, Access::Comment, "bo", Join::New);
     commenter.submit(note("bo-1", "agreed", "bo")).expect("a commenter may comment");
-    assert!(matches!(commenter.submit(PdfChange::RotatePage { page: 0, degrees: 90 }), Err(AdapterError::Forbidden)));
+    assert!(matches!(commenter.submit(PdfChange::RotatePages { pages: vec![0], degrees: 90 }), Err(AdapterError::Forbidden)));
     assert_eq!(commenter.sequence(), Sequence(1), "the refused page change was never sequenced");
 }
 
@@ -1400,4 +1407,186 @@ fn a_window_edit_goes_through_the_room_and_reaches_the_other_replica() {
     assert_eq!(annotation.contents.as_deref(), Some("from the window"));
     assert_eq!(annotation.author.as_deref(), Some("ada"));
     assert_eq!(annotation.name, ada.view().annotations[0].name, "both replicas address the same `/NM`");
+}
+
+// ── increment 1.16: ink, line, stamp and multi-page structural changes ──────
+
+fn ink_change(name: &str) -> PdfChange {
+    PdfChange::AddAnnotation {
+        name: name.to_owned(),
+        page: 0,
+        mark: Mark::Ink { strokes: vec![vec![[10.0, 20.0], [30.0, 40.0]], vec![[50.0, 60.0]]] },
+        style: StyleOverride::default(),
+        contents: "drawn".to_owned(),
+        author: "ada".to_owned(),
+    }
+}
+
+fn line_change(name: &str) -> PdfChange {
+    PdfChange::AddAnnotation {
+        name: name.to_owned(),
+        page: 0,
+        mark: Mark::Line {
+            from: [10.0, 10.0],
+            to: [90.0, 90.0],
+            start: pdfcraft_engine::LineEnding::None,
+            end: pdfcraft_engine::LineEnding::OpenArrow,
+        },
+        style: StyleOverride::default(),
+        contents: "an arrow".to_owned(),
+        author: "ada".to_owned(),
+    }
+}
+
+fn stamp_change(name: &str) -> PdfChange {
+    PdfChange::AddAnnotation {
+        name: name.to_owned(),
+        page: 0,
+        mark: Mark::Stamp { rect: [20.0, 20.0, 120.0, 50.0], stamp: pdfcraft_engine::StampKind::Approved, by: Some("Ada".to_owned()) },
+        style: StyleOverride::default(),
+        contents: String::new(),
+        author: "ada".to_owned(),
+    }
+}
+
+#[test]
+fn two_clients_share_ink_a_line_and_a_stamp() {
+    let mut ada = open(1);
+    let mut bo = open(1);
+    // Each widened shape crosses the wire as its own body and reads back unchanged.
+    for change in [ink_change("ada-ink"), line_change("ada-line"), stamp_change("ada-stamp")] {
+        let wire = PdfChange::from_value(&change.to_value()).expect("the widened shape reads back");
+        assert_eq!(wire, change, "the widened shape round-trips");
+        ada.submit(Access::Edit, change.clone()).expect("an editor may draw, line and stamp");
+        bo.apply(change).expect("the accepted change reaches the other replica");
+    }
+    let mut subtypes: Vec<String> = bo.view().annotations.iter().map(|annotation| annotation.subtype.clone()).collect();
+    subtypes.sort();
+    assert_eq!(subtypes, vec!["Ink".to_owned(), "Line".to_owned(), "Stamp".to_owned()], "each mark kept its type");
+    assert_eq!(ada.view(), bo.view(), "both replicas show the same shapes");
+    // A commenter draws too: the class is a comment, and the role rule has not moved.
+    let mut commenter = open(1);
+    commenter.submit(Access::Comment, ink_change("cy-ink")).expect("a commenter may draw");
+}
+
+#[test]
+fn a_multi_page_change_is_one_ordered_change_and_converges() {
+    let mut ada = open(3);
+    let mut bo = open(3);
+
+    // Two pages rotate in one change; both replicas agree page by page.
+    let rotate = PdfChange::RotatePages { pages: vec![0, 2], degrees: 90 };
+    ada.submit(Access::Edit, rotate.clone()).expect("an editor rotates two pages");
+    bo.apply(rotate).expect("the accepted rotation");
+    assert_eq!(ada.view(), bo.view(), "the multi-page rotation converges");
+    assert_eq!(ada.view().pages.iter().map(|page| page.rotation).collect::<Vec<_>>(), vec![90, 0, 90]);
+
+    // A commenter may not change the page tree, however many pages the change names.
+    let mut commenter = open(3);
+    assert!(matches!(commenter.submit(Access::Comment, PdfChange::RotatePages { pages: vec![0, 2], degrees: 90 }), Err(AdapterError::Forbidden)));
+
+    // Two pages duplicate at one position in one ordered change.
+    let duplicate = PdfChange::DuplicatePages { pages: vec![0, 2], at: Some(1) };
+    ada.submit(Access::Edit, duplicate.clone()).expect("the duplicate");
+    bo.apply(duplicate).expect("the accepted duplicate");
+    assert_eq!(ada.page_count(), 5, "the copies are in");
+    assert_eq!(ada.view(), bo.view(), "the multi-page duplicate converges");
+
+    // Two pages delete in one change, and the change carries each page's copy for its undo.
+    let delete = PdfChange::DeletePages { pages: vec![0, 2] };
+    let applied = ada.submit(Access::Edit, delete.clone()).expect("the delete");
+    bo.apply(delete).expect("the accepted delete");
+    assert_eq!(ada.page_count(), 3, "the pages are gone on both");
+    assert_eq!(ada.view(), bo.view());
+    assert_eq!(applied.page_copies.iter().map(|(at, _)| *at).collect::<Vec<_>>(), vec![0, 2], "a copy per page");
+
+    // The undo restores both pages, each at its own position, on both replicas.
+    let mut restored = bo;
+    for (at, bytes) in applied.page_copies.clone() {
+        let restore = PdfChange::RestorePage { at, copy: None, page_copy: Some(bytes) };
+        ada.submit(Access::Edit, restore.clone()).expect("the page undo");
+        restored.apply(restore).expect("the broadcast restore");
+    }
+    assert_eq!(ada.page_count(), 5, "the undo brought the pages back");
+    assert_eq!(ada.view(), restored.view());
+}
+
+#[test]
+fn the_rooms_undo_takes_back_only_this_participants_last_edit() {
+    use pdfcraft_engine::{Edit, NewAnnotation, Shape, Style};
+
+    use crate::replica::{PdfReplica, Replica};
+
+    let hub = Arc::new(MockHub::new());
+    let mut ada = PdfReplica::new(live_session(&hub, Access::Edit, "ada", Join::New), open(3)).expect("Ada joins");
+    let mut bo = PdfReplica::new(live_session(&hub, Access::Edit, "bo", Join::New), open(3)).expect("Bo joins");
+
+    // Bo draws before Ada edits: a remote entry never enters her undo.
+    let shape = Shape::Ink { strokes: vec![vec![[10.0, 10.0], [20.0, 20.0]]] };
+    let bo_ink = Edit::AddAnnotation(NewAnnotation {
+        page: 0,
+        style: Style::default_for(&shape),
+        shape,
+        contents: "bo's".to_owned(),
+        author: "Bo".to_owned(),
+    });
+    bo.submit(&bo_ink).expect("Bo's ink reaches the relay");
+    assert!(bo.can_undo(), "Bo's own edit is undoable");
+    assert_eq!(ada.catch_up().expect("Ada catches up").len(), 1);
+    assert!(!ada.can_undo(), "a remote entry is not Ada's to undo");
+
+    // Ada adds a comment of her own; the two comments stand side by side.
+    let note_shape = Shape::Note { at: [40.0, 250.0], icon: NoteIcon::Comment };
+    ada.submit(&Edit::AddAnnotation(NewAnnotation {
+        page: 0,
+        style: Style::default_for(&note_shape),
+        shape: note_shape,
+        contents: "ada's".to_owned(),
+        author: "Ada".to_owned(),
+    }))
+    .expect("Ada's note reaches the relay");
+    assert_eq!(bo.catch_up().expect("Bo catches up").len(), 1);
+
+    // Ada's undo deletes her own comment and leaves Bo's exactly where it was.
+    let undone = ada.undo().expect("Ada's undo runs");
+    assert_eq!(undone.len(), 1, "one change, one window edit");
+    assert_eq!(bo.catch_up().expect("Bo catches up").len(), 1);
+    assert_eq!(ada.view().annotations.len(), 1, "only Ada's comment went");
+    assert_eq!(ada.view().annotations[0].author.as_deref(), Some("Bo"));
+    assert!(!ada.can_undo(), "Ada's history is spent");
+    assert!(bo.can_undo(), "Bo's history still holds his ink");
+
+    // A multi-page delete undoes as one step: both pages come back at their positions.
+    assert!(ada.submit(&Edit::DeletePages { pages: vec![0, 2] }).is_ok());
+    assert_eq!(ada.view().pages.len(), 1);
+    assert_eq!(bo.catch_up().expect("Bo catches up").len(), 1);
+    let restored = ada.undo().expect("the page undo runs");
+    assert_eq!(restored.len(), 2, "one window edit per restored page");
+    assert_eq!(ada.view().pages.len(), 3, "both pages are back");
+    let entries = bo.catch_up().expect("Bo applies both restores");
+    assert!(!entries.is_empty(), "the room broadcast the restores");
+    assert_eq!(bo.view().pages, ada.view().pages, "the replicas agree again");
+
+    // A duplicate undoes by deleting the copies it inserted.
+    assert!(ada.submit(&Edit::DuplicatePages { pages: vec![0], at: None }).is_ok());
+    assert_eq!(ada.view().pages.len(), 4);
+    let _ = bo.catch_up().expect("Bo catches up");
+    assert!(ada.undo().is_ok());
+    assert_eq!(ada.view().pages.len(), 3, "the copies are gone");
+    let _ = bo.catch_up().expect("Bo catches up");
+    assert_eq!(bo.view().pages, ada.view().pages);
+
+    // A text edit undoes through its inverse operations, not a whole-string overwrite.
+    let name = ada.view().annotations[0].name.clone().expect("Bo's ink is named");
+    let page = ada.view().annotation(&name).expect("the ink is in view").page;
+    let index = ada.view().annotation(&name).expect("the ink is in view").index;
+    assert!(ada.submit(&Edit::SetAnnotationContents { page, index, text: "edited".to_owned() }).is_ok());
+    assert_eq!(ada.view().annotation(&name).and_then(|annotation| annotation.contents.clone()).as_deref(), Some("edited"));
+    let _ = bo.catch_up().expect("Bo catches up");
+    let text_undo = ada.undo().expect("the text undo runs");
+    // The inverse is per character, as a `Texts` edit is: one window edit per operation.
+    assert!(!text_undo.is_empty(), "the inverse settles the body");
+    assert_eq!(ada.view().annotation(&name).and_then(|annotation| annotation.contents.clone()).as_deref(), Some("bo's"));
+    let _ = bo.catch_up().expect("Bo catches up");
+    assert_eq!(bo.view().annotation(&name).and_then(|annotation| annotation.contents.clone()).as_deref(), Some("bo's"));
 }

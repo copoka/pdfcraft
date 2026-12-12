@@ -91,10 +91,14 @@ pub struct Applied {
     /// The token a delete kept its copy under; `None` when nothing was kept (a comment that was
     /// in the file before the session has no body this replica saw).
     pub copy: Option<String>,
-    /// The body a restore wrote — what the room broadcasts, so a replica applies it too.
+    /// The body a restore wrote — what the room broadcasts, so a replica applies it too. For a
+    /// delete, the body it removed (the add-change a replica restores it with), when it had one.
     pub body: Option<Value>,
     /// The bytes of a deleted page, for the replicas and for the undo.
     pub page_copy: Option<Vec<u8>>,
+    /// Every page a delete removed that was small enough to carry, by its position before the
+    /// delete: a multi-page delete is one ordered change and its undo is one per page.
+    pub page_copies: Vec<(usize, Vec<u8>)>,
 }
 
 /// Copies kept for undo; oldest are dropped past it.
@@ -165,6 +169,11 @@ impl PdfAdapter {
     /// Apply an accepted change to this replica. `stored` is the body to keep for a comment this
     /// session adds.
     pub fn apply(&mut self, change: PdfChange) -> Result<Applied, AdapterError> {
+        // A shape or drawing over the model's bounds is refused here too: a mark built locally
+        // must fail as the reader of a wire body would fail, so every replica refuses alike.
+        if let PdfChange::AddAnnotation { mark, .. } = &change {
+            mark.check()?;
+        }
         let stored = matches!(&change, PdfChange::AddAnnotation { .. } | PdfChange::Reply { .. }).then(|| change.to_value());
         let applied = match change {
             PdfChange::AddAnnotation { name, page, mark, style, contents, author } => self.add(name, page, mark, style, contents, author),
@@ -173,10 +182,10 @@ impl PdfAdapter {
             PdfChange::DeleteAnnotation { name } => self.delete_annotation(name),
             PdfChange::RestoreAnnotation { copy, body } => self.restore_annotation(copy, body),
             PdfChange::SetFieldValue { name, value } => self.set_field(name, value),
-            PdfChange::RotatePage { page, degrees } => self.rotate(page, degrees),
-            PdfChange::DeletePage { page } => self.delete_page(page),
+            PdfChange::RotatePages { pages, degrees } => self.rotate(pages, degrees),
+            PdfChange::DeletePages { pages } => self.delete_pages(pages),
             PdfChange::InsertPage { at, copy } => self.insert_page(at, copy),
-            PdfChange::DuplicatePage { source, at } => self.duplicate_page(source, at),
+            PdfChange::DuplicatePages { pages, at } => self.duplicate_pages(pages, at),
             PdfChange::RestorePage { at, copy, page_copy } => self.restore_page(at, copy, page_copy),
         }?;
         if let (Some(name), Some(body)) = (applied.name.clone(), stored) {
@@ -239,11 +248,11 @@ impl PdfAdapter {
         let (page, index, _) = self.resolve(&name)?;
         let body = self.known.remove(&name);
         let token = body.as_ref().map(|_| self.next_token());
-        if let (Some(token), Some(body)) = (token.clone(), body) {
+        if let (Some(token), Some(body)) = (token.clone(), body.clone()) {
             self.keep_copy(token, body);
         }
         self.write(Edit::DeleteAnnotation { page, index })?;
-        Ok(Applied { copy: token, ..Applied::default() })
+        Ok(Applied { copy: token, body, ..Applied::default() })
     }
 
     fn restore_annotation(&mut self, copy: Option<String>, body: Option<Value>) -> Result<Applied, AdapterError> {
@@ -276,25 +285,46 @@ impl PdfAdapter {
 
     // ── pages ───────────────────────────────────────────────────────────────
 
-    fn rotate(&mut self, page: usize, degrees: i64) -> Result<Applied, AdapterError> {
-        if page >= self.page_count() {
+    fn rotate(&mut self, pages: Vec<usize>, degrees: i64) -> Result<Applied, AdapterError> {
+        if pages.is_empty() {
+            return Err(AdapterError::Invalid("no pages to rotate".into()));
+        }
+        let count = self.page_count();
+        if let Some(page) = pages.iter().find(|page| **page >= count) {
             return Err(AdapterError::Conflict(format!("page {page} is not in the document")));
         }
-        self.write(Edit::RotatePages { pages: vec![page], degrees })?;
+        self.write(Edit::RotatePages { pages, degrees })?;
         Ok(Applied::default())
     }
 
-    fn delete_page(&mut self, page: usize) -> Result<Applied, AdapterError> {
-        if page >= self.page_count() {
+    fn delete_pages(&mut self, pages: Vec<usize>) -> Result<Applied, AdapterError> {
+        if pages.is_empty() {
+            return Err(AdapterError::Invalid("no pages to delete".into()));
+        }
+        let count = self.page_count();
+        if let Some(page) = pages.iter().find(|page| **page >= count) {
             return Err(AdapterError::Conflict(format!("page {page} is not in the document")));
         }
-        let bytes = self.page_copy(page).ok().filter(|bytes| bytes.len() <= MAX_PAGE_COPY_BYTES);
-        let token = bytes.as_ref().map(|_| self.next_token());
-        if let (Some(token), Some(bytes)) = (token.clone(), bytes.clone()) {
-            self.keep_page_copy(token, bytes);
+        // Every page a delete removes leaves a copy for the room's undo; one over the channel's
+        // limit is left out (and the delete still goes: the branch sends the copy only when it
+        // fits), so a multi-page delete carries what can be carried.
+        let mut page_copies = Vec::new();
+        for &page in &pages {
+            if let Some(bytes) = self.page_copy(page).ok().filter(|bytes| bytes.len() <= MAX_PAGE_COPY_BYTES) {
+                page_copies.push((page, bytes));
+            }
         }
-        self.write(Edit::DeletePages { pages: vec![page] })?;
-        Ok(Applied { copy: token, page_copy: bytes, ..Applied::default() })
+        let mut copy = None;
+        if pages.len() == 1
+            && let Some((_, bytes)) = page_copies.first()
+        {
+            let token = self.next_token();
+            self.keep_page_copy(token.clone(), bytes.clone());
+            copy = Some(token);
+        }
+        self.write(Edit::DeletePages { pages })?;
+        let page_copy = page_copies.first().map(|(_, bytes)| bytes.clone());
+        Ok(Applied { copy, page_copy, page_copies, ..Applied::default() })
     }
 
     fn insert_page(&mut self, at: usize, copy: Vec<u8>) -> Result<Applied, AdapterError> {
@@ -306,11 +336,15 @@ impl PdfAdapter {
         Ok(Applied::default())
     }
 
-    fn duplicate_page(&mut self, source: usize, at: Option<usize>) -> Result<Applied, AdapterError> {
-        if source >= self.page_count() {
-            return Err(AdapterError::Conflict(format!("page {source} is not in the document")));
+    fn duplicate_pages(&mut self, pages: Vec<usize>, at: Option<usize>) -> Result<Applied, AdapterError> {
+        if pages.is_empty() {
+            return Err(AdapterError::Invalid("no pages to duplicate".into()));
         }
-        self.write(Edit::DuplicatePages { pages: vec![source], at })?;
+        let count = self.page_count();
+        if let Some(page) = pages.iter().find(|page| **page >= count) {
+            return Err(AdapterError::Conflict(format!("page {page} is not in the document")));
+        }
+        self.write(Edit::DuplicatePages { pages, at })?;
         Ok(Applied::default())
     }
 
