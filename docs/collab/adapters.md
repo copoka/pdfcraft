@@ -755,4 +755,37 @@ the conflict that keeps accepting until resolved, and the scripted link. Gate on
 `metadata --locked` clean, clippy `-D warnings` for the adapter and ui-egui, `xtask layers` 40 OK.
 `.github` and the `bd573ed6` pin untouched; `origin/main` `217586c32` merged.
 
-Next: the desktop and browser hosts implement `RoomLink`; the pin moves when `#8139` lands.
+Next: the desktop and browser hosts implement `RoomLink` (done in 1.22); the pin moves when
+`#8139` lands.
+
+## Increment 1.22: the desktop socket and the browser bridge drive the loop (2026-12-12)
+
+`crates/collab-adapter/src/host.rs` is the transport side of 1.21's `RoomLink` on both shells of
+the app. `HostTransport` is what a host supplies — `poll` for the frames it has now, `send` for one
+answer, `peers` for who is still there — and the frames are `PeerMessage`/`RoomMessage` as JSON, so
+a socket frame and a page message are the same bytes. `HostLink` answers the peer that wrote; when
+the room accepts a submission it also sends `RoomMessage::Applied` (the change and the version it
+produced) to every other peer, so a participant that did not submit still sees it. A peer that left
+is skipped, not an error. `HostDriver` owns the room and the link: `pump(now_ms)` serves what the
+transport has and then ticks the forced-commit policy on the host's own clock, so the shell keeps
+no timer. A join is answered with the committed base and the journal tail after it, exactly what a
+restart replays; join, commit and publication run the one loop of 1.21.
+
+Two hosts implement the seam. `SocketHost` (non-`wasm32`) is the desktop's: a nonblocking loopback
+`TcpListener`, one length-prefixed frame per message, per-peer read and write buffers, a 64 MiB
+bound, and a peer that closes or overruns is dropped rather than blocking the loop. `BridgeHost`
+builds everywhere and is the browser's: one queue pair per peer, filled by the page the app is
+embedded in (the `craft-web-host` `postMessage`/`CustomEvent` shape), with `BridgePeer` writing the
+wire messages and reading the answers.
+
+Tests: adapter 88/88 — the page bridge with two peers (join's base and tail, an accepted change
+broadcast to the other peer with the same body, a viewer refused and still connected, a commit
+publishing the room's base), the host clock committing on idle and nothing before, and the real
+loopback socket with two dialled peers (two joins, a broadcast, a refusal, a commit). Gate on
+`agents` (`CRAFT_I18N_DIR`, `CRAFT_FONTS_DIR`, `umask 022`): `fmt --all -- --check` clean,
+`metadata --locked` OK, `clippy -p pdfcraft-collab-adapter --all-targets --no-deps -D warnings`
+green, `cargo check -p pdfcraft-collab-adapter --target wasm32-unknown-unknown` green, and `cargo
+xtask layers` 40 crates OK. `.github` and the `bd573ed6` pin are untouched.
+
+Next: the cabinet's HTTP callback behind `Cabinet` so a shell can attach `HostDriver` with a real
+publication target; the pin moves when `#8139` lands (still OPEN).
