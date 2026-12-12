@@ -36,6 +36,11 @@
 //!   session submits, the session's replica applies it, and the window applies the edit the room
 //!   accepted; a remote entry comes back as the edit that shows it (increment 1.15). The room's
 //!   per-user Undo and Redo are new operations, never snapshots (increments 1.16 and 1.17).
+//! - [`store`] — the daemon's durable room state: `CURRENT`, the versioned base, `journal.jsonl`
+//!   and `CABINET`, replayed on open (increment 1.20).
+//! - [`control`] — the daemon's commit lock and publication queue: a base is written and queued
+//!   under the lock, published after it, retried with the same key and rebuilt from `CURRENT` vs
+//!   `CABINET` on a restart (increment 1.20).
 //!
 //! Two properties are the whole `Texts` surface here (adapters.md §3): a comment body
 //! (`annotation.set_contents`) and a form-field value (`field.set_value`). Both are edited through
@@ -49,10 +54,12 @@
 pub mod apply;
 pub mod change;
 pub mod commit;
+pub mod control;
 pub mod hub;
 pub mod presence;
 pub mod replica;
 pub mod schema;
+pub mod store;
 pub mod text;
 pub mod transport;
 pub mod view;
@@ -60,10 +67,12 @@ pub mod view;
 pub use apply::{Access, AdapterError, Applied, PdfAdapter};
 pub use change::{ChangeClass, Mark, PdfChange, StyleOverride};
 pub use commit::{Cabinet, CabinetError, CabinetLink, CommitRequest, Committed, RoomBase, SaveAnswer, SessionSave, sha256};
+pub use control::{Control, Pending};
 pub use hub::{DocSchema, HubAdapter, MERGE_KIND, PAGE_TREE_SCOPE, PdfSession, TextEdit};
 pub use presence::{PAGE_KIND, PageSelection, Room, RoomPeer};
 pub use replica::{PdfReplica, Replica, Submitted};
 pub use schema::{Bound, Kind, PdfSchema, Property, Unit};
+pub use store::{CABINET, CURRENT, CabinetCopy, JOURNAL, JournalRecord, Replay, Replayed, Store};
 pub use text::{TEXT_KIND, TextBody, TextTarget};
 pub use transport::{ROOM_INTERVAL, RoomFeed, RoomPump, Step};
 pub use view::{AnnotationNode, FieldNode, OutlineNode, PageNode, PdfView};

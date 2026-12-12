@@ -160,7 +160,14 @@ impl<C: Cabinet> CabinetLink<C> {
     /// is [`AdapterError::Conflict`] (the cabinet's `409`) and the link keeps the old version and
     /// etag, so the room keeps its base and the conflict is shown, not swallowed.
     pub fn commit(&mut self, bytes: Vec<u8>) -> Result<Committed, AdapterError> {
-        let request = CommitRequest::new(self.file.clone(), self.version + 1, self.expected.clone(), bytes);
+        self.commit_at(self.version + 1, bytes)
+    }
+
+    /// Publish `bytes` as the file's version `version`, replacing the copy whose etag the link
+    /// holds. The control plane names the room's committed base instead of a draft number, so the
+    /// idempotency key of a republished base is the one the interrupted attempt would have sent.
+    pub fn commit_at(&mut self, version: u64, bytes: Vec<u8>) -> Result<Committed, AdapterError> {
+        let request = CommitRequest::new(self.file.clone(), version, self.expected.clone(), bytes);
         let committed = self.cabinet.commit(&request).map_err(|error| match error {
             CabinetError::Stale { expected, actual } => AdapterError::Conflict(format!(
                 "the cabinet holds the etag {actual}; this commit expected {} (409)",

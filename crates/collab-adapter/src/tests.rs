@@ -24,9 +24,11 @@ use pdfcraft_testkit::Pdf;
 use crate::apply::{Access, AdapterError, PdfAdapter};
 use crate::change::{Mark, PdfChange, StyleOverride};
 use crate::commit::{Cabinet, CabinetError, CabinetLink, CommitRequest, Committed, SaveAnswer, SessionSave, sha256};
+use crate::control::Control;
 use crate::hub::{DocSchema, HubAdapter, PAGE_TREE_SCOPE, PdfSession};
 use crate::presence::{PAGE_KIND, PageSelection};
 use crate::schema::PdfSchema;
+use crate::store::{CURRENT, CabinetCopy, JOURNAL, Store, scratch_dir};
 use crate::text::TextTarget;
 
 /// A one-page PDF that names a hidden page template `Blank` in its `/Names` tree.
@@ -2013,4 +2015,161 @@ fn the_page_tree_remainder_undoes_and_redoes_in_the_room() {
     assert_eq!(boxes(ada.base().expect("the base saves"))[1][1], [0.0, 0.0, 200.0, 300.0], "the second box is back");
     assert_eq!(ada.redo().expect("the redo runs").len(), 1);
     assert_eq!(boxes(ada.base().expect("the base saves"))[0][1], [10.0, 20.0, 170.0, 260.0], "the redo set the boxes again");
+}
+
+// ── increment 1.20: the durable store and the publication queue ─────────────
+
+/// A base a control-plane test commits, distinct at the start so a stale copy is visible.
+fn base(text: &str) -> Vec<u8> {
+    format!("%PDF-1.7 {text}").into_bytes()
+}
+
+#[test]
+fn a_room_reopens_from_its_base_and_journal() {
+    use std::io::Write as _;
+
+    let dir = scratch_dir("reopen");
+    let hello = note("hello", "first", "ada");
+    {
+        let mut store = Store::open(&dir).expect("the store opens");
+        assert_eq!(store.base_state(), (0, 0));
+        assert!(store.base().expect("the store reads").is_none());
+        store.write_base(4, 2, b"%PDF-base").expect("the base is written");
+        store.record(5, "ada", &hello, 1_000).expect("the change is recorded");
+        store.record(6, "bo", &note("second", "later", "bo"), 2_000).expect("the second change is recorded");
+    }
+
+    let store = Store::open(&dir).expect("the store reopens");
+    assert_eq!(store.base_state(), (4, 2), "CURRENT names the base");
+    assert_eq!(store.base().expect("the store reads").as_deref(), Some(b"%PDF-base".as_slice()));
+    let replay = store.replay().expect("the room replays");
+    assert_eq!((replay.version, replay.epoch), (4, 2));
+    assert_eq!(replay.records.len(), 2, "the tail after the base replays");
+    assert_eq!((replay.records[0].version, replay.records[0].actor.as_str()), (5, "ada"));
+    assert_eq!(replay.records[0].change, hello, "the typed change survives the journal");
+    assert_eq!((replay.records[0].ms, replay.records[1].ms), (1_000, 2_000), "the acceptance time is durable");
+
+    // A torn final line is the write of a change the client was never told about: it is dropped.
+    let mut file = std::fs::OpenOptions::new().append(true).open(dir.join(JOURNAL)).expect("the journal opens");
+    file.write_all(b"{\"version\":7,\"actor\":\"ada\",\"cha").expect("a torn write");
+    drop(file);
+    let store = Store::open(&dir).expect("a torn tail does not stop the room");
+    assert_eq!(store.journal().expect("the journal reads").len(), 2, "the torn record is dropped");
+
+    // Killed mid-append before the base: the record stays, and the truncate after the base drops it.
+    let mut store = Store::open(&dir).expect("the store opens");
+    store.truncate(5).expect("the base's records are dropped");
+    assert_eq!(store.journal().expect("the journal reads").len(), 1, "only the record after the base stays");
+
+    // A broken line anywhere but the tail, and a broken CURRENT, stop the room from opening.
+    let mut journal = std::fs::OpenOptions::new().append(true).open(dir.join(JOURNAL)).expect("the journal opens");
+    journal.write_all(b"{not json}\n{\"version\":9,\"actor\":\"bo\",\"change\":{}}\n").expect("a corrupt record");
+    drop(journal);
+    assert!(Store::open(&dir).expect("the directory opens").journal().is_err(), "a corrupt record is refused");
+    std::fs::write(dir.join(CURRENT), b"{not current}").expect("a broken marker");
+    assert!(Store::open(&dir).is_err(), "a broken CURRENT is refused rather than guessed");
+}
+
+#[test]
+fn a_base_ahead_of_the_cabinet_is_republished_after_a_restart() {
+    let dir = scratch_dir("restart");
+    let cabinet = FakeCabinet::default();
+    {
+        let mut control = Control::open(cabinet.clone(), "file-1", Store::open(&dir).expect("the store opens")).expect("the control plane opens");
+        control.commit(1, 0, base("one")).expect("the commit lock writes the base");
+        assert!(control.pending(), "the commit queues the publication");
+        assert!(cabinet.attempted().is_empty(), "nothing leaves the process inside the lock");
+        let answer = control.publish();
+        assert!(matches!(answer, SaveAnswer::Committed(_)), "the publication after the lock reaches the cabinet");
+        assert_eq!(cabinet.accepted()[0].version, 1);
+        assert_eq!(control.cabinet().expect("the marker is written").version, 1);
+        assert!(!control.dirty());
+    }
+
+    // Reopened after an accepted publication: clean, nothing queued, nothing re-sent.
+    let reopened = Control::open(cabinet.clone(), "file-1", Store::open(&dir).expect("the store reopens")).expect("the control plane reopens");
+    assert!(!reopened.pending() && !reopened.dirty());
+    assert_eq!(cabinet.attempted().len(), 1, "a clean room publishes nothing");
+
+    // Killed after the base write and before the answer: `CURRENT` is ahead of `CABINET`, so the
+    // restart queues the same base and republishes it with the key the interrupted attempt sent.
+    {
+        let mut control = Control::open(cabinet.clone(), "file-1", Store::open(&dir).expect("the store opens")).expect("the control plane opens");
+        control.commit(2, 0, base("two")).expect("the second base is written");
+        assert!(!control.dirty() || control.pending());
+    }
+    let mut restarted = Control::open(cabinet.clone(), "file-1", Store::open(&dir).expect("the store reopens")).expect("the control plane reopens");
+    assert_eq!(restarted.pending_version(), Some(2), "the base ahead of the marker is queued on open");
+    assert!(matches!(restarted.retry(), SaveAnswer::Committed(_)), "the reconnect publishes it");
+    assert_eq!(restarted.cabinet().expect("the marker advanced").version, 2);
+
+    let accepted = cabinet.accepted();
+    assert_eq!(accepted.iter().map(|request| request.version).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(accepted[1].expected.as_deref(), Some(sha256(&base("one")).as_str()), "the next commit replaces the copy the cabinet holds");
+}
+
+#[test]
+fn the_queue_keeps_the_lost_base_and_drops_what_the_newest_supersedes() {
+    let dir = scratch_dir("queue-order");
+    // The cabinet is unreachable for the first attempt: that base's answer is the one the queue
+    // exists for.
+    let cabinet = FakeCabinet::down_for(1);
+    let mut control = Control::open(cabinet.clone(), "file-1", Store::open(&dir).expect("the store opens")).expect("the control plane opens");
+    control.commit(1, 0, base("one")).expect("the first base");
+    assert!(matches!(control.publish(), SaveAnswer::Refused(_)), "the network failure is a retryable refusal");
+    assert_eq!(control.pending_version(), Some(1), "the unanswered base keeps its place");
+
+    // The room keeps accepting changes while the cabinet is down, and two more bases follow.
+    control.record(2, "ada", &note("during", "x", "ada"), 10).expect("the journal takes a change while the cabinet is down");
+    control.commit(2, 0, base("two")).expect("the second base");
+    control.commit(3, 0, base("three")).expect("the third base");
+    assert_eq!(control.pending_version(), Some(1), "a newer base never overtakes the unanswered one");
+
+    assert!(matches!(control.publish(), SaveAnswer::Committed(_)));
+    let attempts = cabinet.attempted();
+    assert_eq!(
+        attempts.iter().map(|request| request.version).collect::<Vec<_>>(),
+        vec![1, 1, 3],
+        "the lost base is sent again first; the middle base is superseded by the newest"
+    );
+    assert_eq!(attempts[0].idempotency_key(), attempts[1].idempotency_key(), "a retry repeats the key, so the cabinet sees one version");
+    let accepted = cabinet.accepted();
+    assert_eq!(accepted.iter().map(|request| request.version).collect::<Vec<_>>(), vec![1, 3], "the cabinet takes one version per published base");
+    assert!(!control.pending() && !control.dirty());
+}
+
+#[test]
+fn a_stale_etag_empties_the_queue_and_keeps_the_base() {
+    let dir = scratch_dir("stale");
+    let cabinet = FakeCabinet::holding("someone-elses-etag");
+    let mut control = Control::open(cabinet.clone(), "file-1", Store::open(&dir).expect("the store opens")).expect("the control plane opens");
+    control.commit(1, 0, base("mine")).expect("the base is written before the cabinet answers");
+    let answer = control.publish();
+    let SaveAnswer::Refused(refusal) = answer else { panic!("a stale etag is a refusal") };
+    assert!(matches!(refusal, AdapterError::Conflict(_)), "the cabinet's 409: {refusal}");
+    assert!(control.conflict().is_some(), "the interface shows the conflict");
+    assert!(!control.pending(), "the same expectedVersion cannot succeed until the copy is resolved");
+    assert_eq!(control.base_state().0, 1, "the room keeps its committed base");
+    assert_eq!(control.replay().expect("the room replays").base.as_deref(), Some(base("mine").as_slice()), "the base is still on disk");
+    assert!(control.dirty(), "the room stays dirty until the cabinet's copy is resolved");
+    assert!(matches!(control.retry(), SaveAnswer::Idle), "an empty queue publishes nothing");
+}
+
+#[test]
+fn a_copy_that_changed_outside_the_session_is_refused_before_the_base_is_written() {
+    let dir = scratch_dir("external");
+    {
+        let mut store = Store::open(&dir).expect("the store opens");
+        store.write_base(1, 0, &base("mine")).expect("the base is written");
+        // The marker names the same version with different bytes: somebody replaced the cabinet's
+        // copy while the room was live.
+        store
+            .set_cabinet(Some(CabinetCopy { version: 1, etag: "etag-1".to_owned(), expected: Some(1), sha256: Some(sha256(&base("someone-else"))) }))
+            .expect("the marker is written");
+    }
+    let mut control = Control::open(FakeCabinet::default(), "file-1", Store::open(&dir).expect("the store opens")).expect("the control plane opens");
+    assert!(control.conflict().is_some(), "the open sees the changed copy");
+    assert!(!control.pending(), "a changed copy is not republished");
+    assert!(matches!(control.commit(2, 0, base("new")), Err(AdapterError::Conflict(_))), "a commit is refused before the base is written");
+    assert_eq!(control.base_state().0, 1, "nothing was written over the cabinet's copy");
 }
