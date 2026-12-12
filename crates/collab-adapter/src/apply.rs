@@ -99,6 +99,9 @@ pub struct Applied {
     /// Every page a delete removed that was small enough to carry, by its position before the
     /// delete: a multi-page delete is one ordered change and its undo is one per page.
     pub page_copies: Vec<(usize, Vec<u8>)>,
+    /// The position a spawned template page took (the engine clamps `at` to the end), which its
+    /// undo deletes.
+    pub page_at: Option<usize>,
 }
 
 /// Copies kept for undo; oldest are dropped past it.
@@ -169,11 +172,10 @@ impl PdfAdapter {
     /// Apply an accepted change to this replica. `stored` is the body to keep for a comment this
     /// session adds.
     pub fn apply(&mut self, change: PdfChange) -> Result<Applied, AdapterError> {
-        // A shape or drawing over the model's bounds is refused here too: a mark built locally
-        // must fail as the reader of a wire body would fail, so every replica refuses alike.
-        if let PdfChange::AddAnnotation { mark, .. } = &change {
-            mark.check()?;
-        }
+        // A shape, a page copy or a name over the model's bounds is refused here too: a change
+        // built locally must fail as the reader of a wire body would fail, so every replica
+        // refuses alike.
+        change.check()?;
         let stored = matches!(&change, PdfChange::AddAnnotation { .. } | PdfChange::Reply { .. }).then(|| change.to_value());
         let applied = match change {
             PdfChange::AddAnnotation { name, page, mark, style, contents, author } => self.add(name, page, mark, style, contents, author),
@@ -187,6 +189,9 @@ impl PdfAdapter {
             PdfChange::InsertPage { at, copy } => self.insert_page(at, copy),
             PdfChange::DuplicatePages { pages, at } => self.duplicate_pages(pages, at),
             PdfChange::RestorePage { at, copy, page_copy } => self.restore_page(at, copy, page_copy),
+            PdfChange::SpawnTemplate { name, at, rename } => self.spawn_template(name, at, rename),
+            PdfChange::SetTemplateHidden { name, hidden } => self.set_template_hidden(name, hidden),
+            PdfChange::ReplacePages { pages, name, bytes, src_pages } => self.replace_pages(pages, name, bytes, src_pages),
         }?;
         if let (Some(name), Some(body)) = (applied.name.clone(), stored) {
             self.known.insert(name, body);
@@ -366,6 +371,55 @@ impl PdfAdapter {
         }
         self.write(insert_edit("restored-page.pdf", bytes.clone(), at))?;
         Ok(Applied { page_copy: Some(bytes), ..Applied::default() })
+    }
+
+    // ── templates and page replacement ──────────────────────────────────────
+
+    /// A page template exists only if the document carries it: refuse before the write, so the
+    /// room's replicas never disagree about whether the change was possible.
+    fn check_template(&self, name: &str) -> Result<(), AdapterError> {
+        let document = self.session.get(self.id).ok_or_else(|| AdapterError::Conflict("the document is gone".into()))?;
+        if document.templates().iter().any(|template| template.name == name) {
+            Ok(())
+        } else {
+            Err(AdapterError::Conflict(format!("the document has no template named {name}")))
+        }
+    }
+
+    fn spawn_template(&mut self, name: String, at: usize, rename: bool) -> Result<Applied, AdapterError> {
+        self.check_template(&name)?;
+        let page_at = at.min(self.page_count());
+        self.write(Edit::SpawnTemplate { name, at, rename })?;
+        Ok(Applied { page_at: Some(page_at), ..Applied::default() })
+    }
+
+    fn set_template_hidden(&mut self, name: String, hidden: bool) -> Result<Applied, AdapterError> {
+        self.check_template(&name)?;
+        self.write(Edit::SetTemplateHidden { name, hidden })?;
+        Ok(Applied::default())
+    }
+
+    fn replace_pages(&mut self, pages: Vec<usize>, name: String, bytes: Vec<u8>, src_pages: Vec<usize>) -> Result<Applied, AdapterError> {
+        if pages.is_empty() || src_pages.is_empty() {
+            return Err(AdapterError::Invalid("a replace change names no page".into()));
+        }
+        if pages.len() != src_pages.len() {
+            return Err(AdapterError::Invalid("every replaced page needs one source page".into()));
+        }
+        let count = self.page_count();
+        if let Some(page) = pages.iter().find(|page| **page >= count) {
+            return Err(AdapterError::Conflict(format!("page {page} is not in the document")));
+        }
+        // Every replaced page leaves a copy for the room's undo, when it fits the channel; a
+        // larger one is left out and the replace still goes (as a delete carries what it can).
+        let mut page_copies = Vec::new();
+        for &page in &pages {
+            if let Some(bytes) = self.page_copy(page).ok().filter(|bytes| bytes.len() <= MAX_PAGE_COPY_BYTES) {
+                page_copies.push((page, bytes));
+            }
+        }
+        self.write(Edit::ReplacePages { pages, name, bytes: Arc::new(bytes), src_pages })?;
+        Ok(Applied { page_copies, ..Applied::default() })
     }
 
     // ── shared ──────────────────────────────────────────────────────────────

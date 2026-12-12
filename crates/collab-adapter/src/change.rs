@@ -10,7 +10,7 @@
 //! A `Texts` change is a whole string: `annotation.set_contents` and `field.set_value`. A change
 //! the projection cannot represent is refused here, before the document changes.
 
-use pdfcraft_engine::{LineEnding, Markup, NoteIcon, ReviewState, Shape, StampKind, Style};
+use pdfcraft_engine::{BorderShape, LineEnding, Markup, NoteIcon, ReviewState, Shape, StampKind, Style};
 use serde_json::{Map, Value, json};
 
 use crate::apply::AdapterError;
@@ -58,6 +58,11 @@ pub enum Mark {
         stamp: StampKind,
         by: Option<String>,
     },
+    /// A text box (FreeText) showing the comment's contents (increment 1.17).
+    TextBox {
+        rect: [f64; 4],
+        font_size: f64,
+    },
 }
 
 impl Mark {
@@ -71,6 +76,7 @@ impl Mark {
             Self::Line { from, to, start, end } => Shape::Line { from: *from, to: *to, start: *start, end: *end },
             Self::Ink { strokes } => Shape::Ink { strokes: strokes.clone() },
             Self::Stamp { rect, stamp, by } => Shape::Stamp { rect: *rect, stamp: *stamp, by: by.clone() },
+            Self::TextBox { rect, font_size } => Shape::TextBox { rect: *rect, font_size: *font_size },
         }
     }
 
@@ -85,6 +91,7 @@ impl Mark {
                 PdfSchema::check_count(Kind::Annotation, Property::Points, points)
             }
             Self::Stamp { by: Some(by), .. } => PdfSchema::check_bytes(Kind::Annotation, Property::StampText, by),
+            Self::TextBox { font_size, .. } => PdfSchema::check_font_size(*font_size),
             _ => Ok(()),
         }
     }
@@ -92,11 +99,20 @@ impl Mark {
 
 /// The style properties the increment carries: the rest of `Style` keeps the engine's default for
 /// the shape. A body that names another style property is refused, not silently dropped.
+///
+/// Increment 1.17 adds a fill, a border colour and a border shape, so a text box and a filled
+/// rectangle or oval cross the wire as the window draws them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StyleOverride {
     pub color: Option<[f64; 3]>,
     pub opacity: Option<f64>,
     pub width: Option<f64>,
+    /// An interior fill (a text box's background); `None` keeps the shape's default.
+    pub fill: Option<[f64; 3]>,
+    /// A text box's border colour where it differs from the text's.
+    pub border_color: Option<[f64; 3]>,
+    /// A text box's border shape (the engine default is a rectangle).
+    pub border_shape: Option<BorderShape>,
 }
 
 impl StyleOverride {
@@ -111,6 +127,15 @@ impl StyleOverride {
         }
         if let Some(width) = self.width {
             style.width = width;
+        }
+        if let Some(fill) = self.fill {
+            style.fill = Some(fill);
+        }
+        if let Some(border_color) = self.border_color {
+            style.border_color = Some(border_color);
+        }
+        if let Some(border_shape) = self.border_shape {
+            style.border_shape = border_shape;
         }
         style
     }
@@ -142,6 +167,15 @@ pub enum PdfChange {
     DuplicatePages { pages: Vec<usize>, at: Option<usize> },
     /// Put a deleted page back: by the server's token, or with the bytes the room broadcast.
     RestorePage { at: usize, copy: Option<String>, page_copy: Option<Vec<u8>> },
+    /// Insert a copy of page template `name` at `at` (clamped to the end), as `Template.spawn`
+    /// adds it (increment 1.17).
+    SpawnTemplate { name: String, at: usize, rename: bool },
+    /// Show a page template at the end of the document, or take its page out again
+    /// (`Template.hidden`, increment 1.17).
+    SetTemplateHidden { name: String, hidden: bool },
+    /// Replace the content of `pages` with `src_pages` of another PDF; the replaced pages keep
+    /// their links, comments and bookmarks (increment 1.17).
+    ReplacePages { pages: Vec<usize>, name: String, bytes: Vec<u8>, src_pages: Vec<usize> },
 }
 
 impl PdfChange {
@@ -159,6 +193,9 @@ impl PdfChange {
             Self::InsertPage { .. } => "page.insert",
             Self::DuplicatePages { .. } => "page.duplicate",
             Self::RestorePage { .. } => "page.restore",
+            Self::SpawnTemplate { .. } => "page.template.spawn",
+            Self::SetTemplateHidden { .. } => "page.template.hidden",
+            Self::ReplacePages { .. } => "page.replace",
         }
     }
 
@@ -175,7 +212,10 @@ impl PdfChange {
             | Self::DeletePages { .. }
             | Self::InsertPage { .. }
             | Self::DuplicatePages { .. }
-            | Self::RestorePage { .. } => ChangeClass::Structural,
+            | Self::RestorePage { .. }
+            | Self::SpawnTemplate { .. }
+            | Self::SetTemplateHidden { .. }
+            | Self::ReplacePages { .. } => ChangeClass::Structural,
         }
     }
 
@@ -183,6 +223,30 @@ impl PdfChange {
     /// merge-class change but not an annotation, so a commenter may not write one.
     pub const fn is_annotation(&self) -> bool {
         !matches!(self, Self::SetFieldValue { .. }) && matches!(self.class(), ChangeClass::Merge)
+    }
+
+    /// Refuse a change over the model's bounds before it reaches the wire or the relay: a local
+    /// change fails exactly where a body read from the wire would.
+    pub fn check(&self) -> Result<(), AdapterError> {
+        match self {
+            Self::AddAnnotation { mark, .. } => mark.check(),
+            Self::SpawnTemplate { name, .. } | Self::SetTemplateHidden { name, .. } => PdfSchema::check_bytes(Kind::Document, Property::Name, name),
+            Self::ReplacePages { pages, name, bytes, src_pages } => {
+                PdfSchema::check_bytes(Kind::Document, Property::Name, name)?;
+                PdfSchema::check_len(Kind::Page, Property::PageCopy, bytes.len())?;
+                if !bytes.starts_with(b"%PDF-") {
+                    return Err(AdapterError::Invalid("a replaced page must come from a PDF file".into()));
+                }
+                if pages.is_empty() || src_pages.is_empty() {
+                    return Err(AdapterError::Invalid("a replace change names no page".into()));
+                }
+                if pages.len() != src_pages.len() {
+                    return Err(AdapterError::Invalid("every replaced page needs one source page".into()));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Read a change from its JSON body.
@@ -202,6 +266,16 @@ impl PdfChange {
                 value: bounded_text(value, "value", Kind::Field, Property::Value)?,
             }),
             "page.rotate" | "page.delete" | "page.insert" | "page.duplicate" | "page.restore" => page_from(action, value),
+            "page.template.spawn" => Ok(Self::SpawnTemplate {
+                name: bounded_text(value, "name", Kind::Document, Property::Name)?,
+                at: index(value, "at")?,
+                rename: value.get("rename").and_then(Value::as_bool).unwrap_or(false),
+            }),
+            "page.template.hidden" => Ok(Self::SetTemplateHidden {
+                name: bounded_text(value, "name", Kind::Document, Property::Name)?,
+                hidden: value.get("hidden").and_then(Value::as_bool).ok_or(AdapterError::Missing("hidden"))?,
+            }),
+            "page.replace" => replace_from(value),
             other => Err(AdapterError::Unsupported(format!("the change `{other}`"))),
         }
     }
@@ -248,6 +322,13 @@ impl PdfChange {
                 Some(bytes) => json!({"action": self.action(), "at": at, "bytes": base64_encode(bytes)}),
                 None => json!({"action": self.action(), "at": at, "copy": copy}),
             },
+            Self::SpawnTemplate { name, at, rename } => {
+                json!({"action": self.action(), "name": name, "at": at, "rename": rename})
+            }
+            Self::SetTemplateHidden { name, hidden } => json!({"action": self.action(), "name": name, "hidden": hidden}),
+            Self::ReplacePages { pages, name, bytes, src_pages } => {
+                json!({"action": self.action(), "pages": pages, "name": name, "bytes": base64_encode(bytes), "src_pages": src_pages})
+            }
         }
     }
 }
@@ -314,6 +395,24 @@ fn page_from(action: &str, value: &Value) -> Result<PdfChange, AdapterError> {
             }
             PdfChange::RestorePage { at: index(value, "at")?, copy, page_copy }
         }
+    })
+}
+
+/// A replace change: the pages it rewrites, the file it reads and that file's pages.
+fn replace_from(value: &Value) -> Result<PdfChange, AdapterError> {
+    let entries = required(value, "src_pages")?.as_array().ok_or(AdapterError::Type("src_pages"))?;
+    if entries.is_empty() {
+        return Err(AdapterError::Invalid("`src_pages` is empty".into()));
+    }
+    let mut src_pages = Vec::with_capacity(entries.len());
+    for entry in entries {
+        src_pages.push(entry.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or(AdapterError::Type("src_pages"))?);
+    }
+    Ok(PdfChange::ReplacePages {
+        pages: pages_field(value)?,
+        name: bounded_text(value, "name", Kind::Document, Property::Name)?,
+        bytes: page_copy_field(value)?,
+        src_pages,
     })
 }
 
@@ -414,6 +513,11 @@ fn mark_from(shape: &Value) -> Result<Mark, AdapterError> {
             };
             Ok(Mark::Stamp { rect: number_array::<4>(shape, "rect")?, stamp, by })
         }
+        "text_box" => {
+            let font_size = finite(required(shape, "font_size")?, "font_size")?;
+            PdfSchema::check_font_size(font_size)?;
+            Ok(Mark::TextBox { rect: number_array::<4>(shape, "rect")?, font_size })
+        }
         other => Err(AdapterError::Unsupported(format!("the annotation shape `{other}`"))),
     }
 }
@@ -463,21 +567,11 @@ fn style_from(style: Option<&Value>) -> Result<StyleOverride, AdapterError> {
     let Some(style) = style.filter(|style| !style.is_null()) else { return Ok(StyleOverride::default()) };
     let object = style.as_object().ok_or(AdapterError::Type("style"))?;
     for key in object.keys() {
-        if !matches!(key.as_str(), "color" | "opacity" | "width") {
+        if !matches!(key.as_str(), "color" | "opacity" | "width" | "fill" | "border_color" | "border_shape") {
             return Err(AdapterError::Unsupported(format!("the style property `{key}`")));
         }
     }
-    let color = match object.get("color") {
-        None | Some(Value::Null) => None,
-        Some(color) => {
-            let entries = color.as_array().filter(|entries| entries.len() == 3).ok_or(AdapterError::Type("color"))?;
-            let mut rgb = [0.0; 3];
-            for (slot, entry) in rgb.iter_mut().zip(entries) {
-                *slot = unit_field(entry, "color")?;
-            }
-            Some(rgb)
-        }
-    };
+    let color = color_field(object.get("color"), "color")?;
     let opacity = object.get("opacity").map(|value| unit_field(value, "opacity")).transpose()?;
     let width = match object.get("width") {
         None | Some(Value::Null) => None,
@@ -489,7 +583,31 @@ fn style_from(style: Option<&Value>) -> Result<StyleOverride, AdapterError> {
             Some(width)
         }
     };
-    Ok(StyleOverride { color, opacity, width })
+    let fill = color_field(object.get("fill"), "fill")?;
+    let border_color = color_field(object.get("border_color"), "border_color")?;
+    let border_shape = match object.get("border_shape") {
+        None | Some(Value::Null) => None,
+        Some(shape) => {
+            let name = shape.as_str().ok_or(AdapterError::Type("border_shape"))?;
+            Some(BorderShape::parse(name).ok_or_else(|| AdapterError::Invalid(format!("unknown border shape `{name}`")))?)
+        }
+    };
+    Ok(StyleOverride { color, opacity, width, fill, border_color, border_shape })
+}
+
+/// An RGB colour, each channel 0–1; absent and `null` both leave the default.
+fn color_field(color: Option<&Value>, key: &'static str) -> Result<Option<[f64; 3]>, AdapterError> {
+    match color {
+        None | Some(Value::Null) => Ok(None),
+        Some(color) => {
+            let entries = color.as_array().filter(|entries| entries.len() == 3).ok_or(AdapterError::Type(key))?;
+            let mut rgb = [0.0; 3];
+            for (slot, entry) in rgb.iter_mut().zip(entries) {
+                *slot = unit_field(entry, key)?;
+            }
+            Ok(Some(rgb))
+        }
+    }
 }
 
 /// The branch's `IconWire` snake_case names.
@@ -561,6 +679,7 @@ fn mark_to_value(mark: &Mark) -> Value {
             }
             shape
         }
+        Mark::TextBox { rect, font_size } => json!({"kind": "text_box", "rect": rect, "font_size": font_size}),
     }
 }
 
@@ -574,6 +693,15 @@ fn style_to_value(style: &StyleOverride) -> Map<String, Value> {
     }
     if let Some(width) = style.width {
         object.insert("width".into(), json!(width));
+    }
+    if let Some(fill) = style.fill {
+        object.insert("fill".into(), json!(fill));
+    }
+    if let Some(border_color) = style.border_color {
+        object.insert("border_color".into(), json!(border_color));
+    }
+    if let Some(border_shape) = style.border_shape {
+        object.insert("border_shape".into(), json!(border_shape.name().to_ascii_lowercase()));
     }
     object
 }
@@ -678,7 +806,7 @@ mod tests {
                     name: "ada-1".into(),
                     page: 0,
                     mark: Mark::Note { at: [40.0, 250.0], icon: NoteIcon::Comment },
-                    style: StyleOverride { color: Some([1.0, 0.82, 0.0]), opacity: Some(1.0), width: None },
+                    style: StyleOverride { color: Some([1.0, 0.82, 0.0]), opacity: Some(1.0), ..StyleOverride::default() },
                     contents: "hello".into(),
                     author: "ada".into(),
                 },
@@ -690,7 +818,7 @@ mod tests {
                     name: "ada-line".into(),
                     page: 0,
                     mark: Mark::Line { from: [10.0, 10.0], to: [90.0, 90.0], start: LineEnding::None, end: LineEnding::OpenArrow },
-                    style: StyleOverride { color: Some([0.89, 0.13, 0.13]), opacity: Some(1.0), width: Some(2.0) },
+                    style: StyleOverride { color: Some([0.89, 0.13, 0.13]), opacity: Some(1.0), width: Some(2.0), ..StyleOverride::default() },
                     contents: "an arrow".into(),
                     author: "ada".into(),
                 },
@@ -721,6 +849,25 @@ mod tests {
                 "annotation.add",
                 Merge,
             ),
+            (
+                PdfChange::AddAnnotation {
+                    name: "ada-box".into(),
+                    page: 0,
+                    mark: Mark::TextBox { rect: [20.0, 200.0, 160.0, 240.0], font_size: 12.0 },
+                    style: StyleOverride {
+                        color: Some([0.0, 0.0, 0.0]),
+                        opacity: Some(1.0),
+                        width: Some(1.0),
+                        fill: Some([1.0, 1.0, 0.8]),
+                        border_color: Some([0.2, 0.3, 0.4]),
+                        border_shape: Some(BorderShape::Oval),
+                    },
+                    contents: "a note in a box".into(),
+                    author: "ada".into(),
+                },
+                "annotation.add",
+                Merge,
+            ),
             (PdfChange::SetAnnotationContents { name: "ada-1".into(), text: "hi".into() }, "annotation.set_contents", Merge),
             (
                 PdfChange::Reply { name: "bo-1".into(), parent: "ada-1".into(), text: Some("agreed".into()), author: "bo".into(), state: None },
@@ -746,6 +893,13 @@ mod tests {
             (PdfChange::InsertPage { at: 0, copy: pdf_copy() }, "page.insert", Structural),
             (PdfChange::DuplicatePages { pages: vec![0], at: Some(1) }, "page.duplicate", Structural),
             (PdfChange::RestorePage { at: 1, copy: None, page_copy: Some(pdf_copy()) }, "page.restore", Structural),
+            (PdfChange::SpawnTemplate { name: "Blank".into(), at: 2, rename: true }, "page.template.spawn", Structural),
+            (PdfChange::SetTemplateHidden { name: "Blank".into(), hidden: false }, "page.template.hidden", Structural),
+            (
+                PdfChange::ReplacePages { pages: vec![0, 2], name: "other.pdf".into(), bytes: pdf_copy(), src_pages: vec![0, 1] },
+                "page.replace",
+                Structural,
+            ),
         ]
     }
 
@@ -765,19 +919,25 @@ mod tests {
     fn a_change_outside_the_projection_is_refused_by_name() {
         let text = json!({"action": "page.text.set", "page": 0, "text": "x"});
         assert!(matches!(PdfChange::from_value(&text), Err(AdapterError::Unsupported(action)) if action.contains("page.text.set")));
-        // Once outside the projection, still outside in increment 1.16: a text box, a custom
-        // stamp (its picture is an object reference no replica holds) and a fill property.
-        let text_box = json!({
+        // A text box crosses the wire in increment 1.17, but its Fill & Sign sibling, a custom
+        // stamp (its picture is an object reference no replica holds) and a part opacity do not.
+        let typewriter = json!({
             "action": "annotation.add", "nm": "s-1", "page": 0,
-            "shape": {"kind": "text_box", "rect": [0, 0, 10, 10], "font_size": 12}, "contents": "", "author": "ada"
+            "shape": {"kind": "typewriter", "rect": [0, 0, 10, 10], "font_size": 12}, "contents": "", "author": "ada"
         });
-        assert!(matches!(PdfChange::from_value(&text_box), Err(AdapterError::Unsupported(_))));
+        assert!(matches!(PdfChange::from_value(&typewriter), Err(AdapterError::Unsupported(_))));
         let style = json!({
             "action": "annotation.add", "nm": "s-1", "page": 0,
-            "shape": {"kind": "note", "at": [1, 2]}, "style": {"fill": [1, 1, 1]},
+            "shape": {"kind": "note", "at": [1, 2]}, "style": {"fill_opacity": 0.5},
             "contents": "", "author": "ada"
         });
         assert!(matches!(PdfChange::from_value(&style), Err(AdapterError::Unsupported(_))));
+        // A text box whose font size is outside the model's range fails like a wire body would.
+        let over_bound = json!({
+            "action": "annotation.add", "nm": "s-2", "page": 0,
+            "shape": {"kind": "text_box", "rect": [0, 0, 10, 10], "font_size": 5000}, "contents": "", "author": "ada"
+        });
+        assert!(matches!(PdfChange::from_value(&over_bound), Err(AdapterError::Invalid(_))));
     }
 
     #[test]

@@ -29,6 +29,30 @@ use crate::presence::{PAGE_KIND, PageSelection};
 use crate::schema::PdfSchema;
 use crate::text::TextTarget;
 
+/// A one-page PDF that names a hidden page template `Blank` in its `/Names` tree.
+fn template_fixture() -> Vec<u8> {
+    Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R /Names << /Templates << /Names [(Blank) 5 0 R] >> >> >>")
+        .obj("<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 200 300] >>")
+        .obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        .obj("<< /Type /Page /Parent 2 0 R /Contents 6 0 R /Resources << /Font << /F1 3 0 R >> >> >>")
+        .obj("<< /Type /Template /MediaBox [0 0 200 300] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>")
+        .stream("", "BT /F1 24 Tf 20 150 Td (Template) Tj ET")
+        .stream("", "BT /F1 24 Tf 20 150 Td (Page 1) Tj ET")
+        .build()
+}
+
+/// A one-page PDF whose content says `Other`, the source of a Replace Pages change.
+fn other_fixture() -> Vec<u8> {
+    Pdf::new()
+        .obj("<< /Type /Catalog /Pages 2 0 R >>")
+        .obj("<< /Type /Pages /Kids [4 0 R] /Count 1 /MediaBox [0 0 200 300] >>")
+        .obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        .obj("<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F1 3 0 R >> >> >>")
+        .stream("", "BT /F1 24 Tf 20 150 Td (Other) Tj ET")
+        .build()
+}
+
 /// A small PDF with `pages` pages, each showing `Page N`.
 fn fixture(pages: usize) -> Vec<u8> {
     let kids: Vec<String> = (0..pages).map(|page| format!("{} 0 R", 4 + 2 * page)).collect();
@@ -108,6 +132,23 @@ fn note(name: &str, contents: &str, author: &str) -> PdfChange {
     note_on(name, 0, contents, author)
 }
 
+/// A window's ordinary "add a sticky note" edit, for the replica path.
+fn note_edit(contents: &str, author: &str) -> pdfcraft_engine::Edit {
+    let shape = pdfcraft_engine::Shape::Note { at: [40.0, 250.0], icon: NoteIcon::Comment };
+    pdfcraft_engine::Edit::AddAnnotation(pdfcraft_engine::NewAnnotation {
+        page: 0,
+        style: pdfcraft_engine::Style::default_for(&shape),
+        shape,
+        contents: contents.to_owned(),
+        author: author.to_owned(),
+    })
+}
+
+/// A window's "replace pages" edit, for the replica path.
+fn replace_edit(bytes: Vec<u8>) -> pdfcraft_engine::Edit {
+    pdfcraft_engine::Edit::ReplacePages { pages: vec![0, 2], name: "other.pdf".to_owned(), bytes: Arc::new(bytes), src_pages: vec![0, 0] }
+}
+
 fn names(adapter: &PdfAdapter) -> Vec<String> {
     adapter.view().annotation_names()
 }
@@ -176,7 +217,7 @@ fn two_clients_share_a_typed_highlight() {
         name: "ada-hl-1".to_owned(),
         page: 0,
         mark: Mark::TextMarkup { markup: Markup::Highlight, quads: quads.clone() },
-        style: StyleOverride { color: Some([0.1, 0.7, 0.3]), opacity: Some(0.4), width: None },
+        style: StyleOverride { color: Some([0.1, 0.7, 0.3]), opacity: Some(0.4), ..StyleOverride::default() },
         contents: "look here".to_owned(),
         author: "ada".to_owned(),
     };
@@ -202,7 +243,7 @@ fn two_clients_share_a_typed_highlight() {
         name: "ada-hl-1".to_owned(),
         page: 0,
         mark: Mark::TextMarkup { markup: Markup::Highlight, quads },
-        style: StyleOverride { color: Some([0.1, 0.7, 0.3]), opacity: Some(0.4), width: None },
+        style: StyleOverride { color: Some([0.1, 0.7, 0.3]), opacity: Some(0.4), ..StyleOverride::default() },
         contents: "look here".to_owned(),
         author: "ada".to_owned(),
     })
@@ -324,12 +365,12 @@ fn an_unsupported_edit_is_refused_before_the_document_changes() {
     assert!(matches!(PdfChange::from_value(&text), Err(AdapterError::Unsupported(_))));
 
     // A shape the projection cannot carry is refused too, and nothing changes.
-    let text_box = serde_json::json!({
+    let typewriter = serde_json::json!({
         "action": "annotation.add", "nm": "s-1", "page": 0,
-        "shape": {"kind": "text_box", "rect": [0, 0, 10, 10], "font_size": 12},
+        "shape": {"kind": "typewriter", "rect": [0, 0, 10, 10], "font_size": 12},
         "contents": "", "author": "ada"
     });
-    assert!(matches!(PdfChange::from_value(&text_box), Err(AdapterError::Unsupported(_))));
+    assert!(matches!(PdfChange::from_value(&typewriter), Err(AdapterError::Unsupported(_))));
     // A stamp outside the palette is refused by name, as the branch names it.
     let unknown_stamp = serde_json::json!({
         "action": "annotation.add", "nm": "s-2", "page": 0,
@@ -1589,4 +1630,217 @@ fn the_rooms_undo_takes_back_only_this_participants_last_edit() {
     assert_eq!(ada.view().annotation(&name).and_then(|annotation| annotation.contents.clone()).as_deref(), Some("bo's"));
     let _ = bo.catch_up().expect("Bo catches up");
     assert_eq!(bo.view().annotation(&name).and_then(|annotation| annotation.contents.clone()).as_deref(), Some("bo's"));
+}
+
+// ── increment 1.17: text boxes, fill and border, templates, replace pages, redo ──
+
+#[test]
+fn a_text_box_carries_its_fill_and_border_to_both_replicas() {
+    let mut ada = open(1);
+    let mut bo = open(1);
+    let change = PdfChange::AddAnnotation {
+        name: "ada-box".to_owned(),
+        page: 0,
+        mark: Mark::TextBox { rect: [20.0, 200.0, 160.0, 240.0], font_size: 12.0 },
+        style: StyleOverride {
+            color: Some([0.0, 0.0, 0.0]),
+            opacity: Some(1.0),
+            width: Some(1.0),
+            fill: Some([1.0, 1.0, 0.8]),
+            border_color: Some([0.2, 0.3, 0.4]),
+            border_shape: Some(pdfcraft_engine::BorderShape::Oval),
+        },
+        contents: "a note in a box".to_owned(),
+        author: "ada".to_owned(),
+    };
+    let wire = PdfChange::from_value(&change.to_value()).expect("the text box reads back");
+    assert_eq!(wire, change, "a text box and its fill and border survive the wire");
+    ada.submit(Access::Edit, change.clone()).expect("an editor may place a text box");
+    bo.apply(change).expect("the accepted text box reaches the other replica");
+    let annotation = bo.view().annotation("ada-box").cloned().expect("the box is in the view");
+    assert_eq!(annotation.subtype, "FreeText");
+    assert_eq!(ada.view(), bo.view(), "both replicas show the same comment");
+}
+
+#[test]
+fn a_template_change_spawns_shows_and_hides_pages() {
+    let mut ada = PdfAdapter::open("template.pdf", template_fixture()).expect("the template fixture opens");
+    let mut bo = PdfAdapter::open("template.pdf", template_fixture()).expect("the template fixture opens");
+
+    let spawn = PdfChange::SpawnTemplate { name: "Blank".to_owned(), at: 1, rename: false };
+    let applied = ada.submit(Access::Edit, spawn.clone()).expect("an editor spawns a template page");
+    bo.apply(spawn).expect("the accepted spawn");
+    assert_eq!(ada.page_count(), 2, "the spawned page is in");
+    assert_eq!(applied.page_at, Some(1), "the undo knows where the page went");
+    assert_eq!(ada.view(), bo.view());
+
+    let show = PdfChange::SetTemplateHidden { name: "Blank".to_owned(), hidden: false };
+    ada.submit(Access::Edit, show.clone()).expect("the template page is shown");
+    bo.apply(show).expect("the accepted show");
+    assert_eq!(ada.page_count(), 3, "the shown template page goes at the end");
+
+    let hide = PdfChange::SetTemplateHidden { name: "Blank".to_owned(), hidden: true };
+    ada.submit(Access::Edit, hide.clone()).expect("the template page is hidden again");
+    bo.apply(hide).expect("the accepted hide");
+    assert_eq!(ada.page_count(), 2);
+    assert_eq!(ada.view(), bo.view());
+
+    // A name the document does not carry is refused before the page tree changes.
+    let unknown = PdfChange::SpawnTemplate { name: "Missing".to_owned(), at: 0, rename: false };
+    assert!(matches!(ada.submit(Access::Edit, unknown), Err(AdapterError::Conflict(_))));
+    assert_eq!(ada.page_count(), 2, "the refusal changed nothing");
+}
+
+#[test]
+fn a_replace_change_rewrites_several_pages_and_keeps_their_copies() {
+    let mut ada = open(3);
+    let mut bo = open(3);
+    let before = ada.page_copy(0).expect("page 0 extracts");
+    let replace = PdfChange::ReplacePages { pages: vec![0, 2], name: "other.pdf".to_owned(), bytes: other_fixture(), src_pages: vec![0, 0] };
+    let applied = ada.submit(Access::Edit, replace.clone()).expect("an editor replaces two pages");
+    bo.apply(replace).expect("the accepted replace");
+    assert_eq!(ada.page_count(), 3, "a replace keeps the page count");
+    assert_eq!(ada.view(), bo.view());
+    assert_eq!(applied.page_copies.iter().map(|(at, _)| *at).collect::<Vec<_>>(), vec![0, 2], "a copy per replaced page");
+    let after = ada.page_copy(0).expect("the replaced page extracts");
+    assert_ne!(before, after, "the page content changed");
+    assert!(after.windows(5).any(|window| window == b"Other"), "the source page content is in place");
+
+    // A commenter may not rewrite pages, and a source list that does not match is refused.
+    let mut commenter = open(3);
+    assert!(matches!(
+        commenter.submit(
+            Access::Comment,
+            PdfChange::ReplacePages { pages: vec![0], name: "x.pdf".to_owned(), bytes: other_fixture(), src_pages: vec![0] }
+        ),
+        Err(AdapterError::Forbidden)
+    ));
+    assert!(matches!(
+        commenter.submit(
+            Access::Edit,
+            PdfChange::ReplacePages { pages: vec![0], name: "x.pdf".to_owned(), bytes: other_fixture(), src_pages: vec![0, 0] }
+        ),
+        Err(AdapterError::Invalid(_))
+    ));
+}
+
+#[test]
+fn the_rooms_redo_replays_the_undone_edit_and_never_a_peers() {
+    use crate::replica::{PdfReplica, Replica};
+
+    let hub = Arc::new(MockHub::new());
+    let mut ada = PdfReplica::new(live_session(&hub, Access::Edit, "ada", Join::New), open(1)).expect("Ada joins");
+    let mut bo = PdfReplica::new(live_session(&hub, Access::Edit, "bo", Join::New), open(1)).expect("Bo joins");
+
+    // Bo's note is remote to Ada and enters neither her Undo nor her Redo.
+    bo.submit(&note_edit("bo's", "Bo")).expect("Bo's note reaches the room");
+    assert_eq!(ada.catch_up().expect("Ada catches up").len(), 1);
+    assert!(!ada.can_undo() && !ada.can_redo(), "a remote entry is nobody else's step");
+
+    // Ada's own note, undone and then redone as a new operation.
+    ada.submit(&note_edit("ada's", "Ada")).expect("Ada's note reaches the room");
+    let name = ada
+        .view()
+        .annotations
+        .iter()
+        .find(|annotation| annotation.author.as_deref() == Some("Ada"))
+        .and_then(|annotation| annotation.name.clone())
+        .expect("Ada's note is named");
+    assert!(ada.can_undo() && !ada.can_redo());
+    assert_eq!(ada.undo().expect("the undo runs").len(), 1);
+    assert!(ada.view().annotation(&name).is_none(), "the undo took Ada's note back");
+    assert!(ada.can_redo(), "the undo left a step to redo");
+    let _ = bo.catch_up().expect("Bo applies the undo");
+    assert!(bo.view().annotation(&name).is_none());
+    assert!(bo.view().annotations.iter().any(|annotation| annotation.author.as_deref() == Some("Bo")), "Bo's note stayed");
+
+    // A peer writes between Ada's undo and her redo: that change stays and does not clear Redo.
+    bo.submit(&note_edit("bo again", "Bo")).expect("Bo's second note reaches the room");
+    assert_eq!(ada.catch_up().expect("Ada catches up").len(), 1);
+    assert!(ada.can_redo(), "a remote entry does not clear Ada's Redo");
+
+    assert_eq!(ada.redo().expect("the redo runs").len(), 1);
+    let restored = ada.view().annotation(&name).cloned().expect("the redo put Ada's note back");
+    assert_eq!(restored.contents.as_deref(), Some("ada's"));
+    assert!(
+        ada.view()
+            .annotations
+            .iter()
+            .any(|annotation| annotation.author.as_deref() == Some("Bo") && annotation.contents.as_deref() == Some("bo again")),
+        "the peer's edit survived the redo"
+    );
+    assert!(!ada.can_redo(), "the redo consumed the step");
+    assert!(ada.can_undo(), "the redo is itself undoable");
+
+    let _ = bo.catch_up().expect("Bo applies the delete and the re-add");
+    assert!(bo.view().annotation(&name).is_some());
+    assert_eq!(bo.view(), ada.view(), "both replicas agree after the redo");
+}
+
+#[test]
+fn a_text_edit_undoes_and_redoes_as_a_new_operation() {
+    use crate::replica::{PdfReplica, Replica};
+
+    let hub = Arc::new(MockHub::new());
+    let mut ada = PdfReplica::new(live_session(&hub, Access::Edit, "ada", Join::New), open(1)).expect("Ada joins");
+    ada.submit(&note_edit("first", "Ada")).expect("Ada's note reaches the room");
+    let annotation = ada.view().annotations[0].clone();
+    let name = annotation.name.clone().expect("the note is named");
+    assert!(
+        ada.submit(&pdfcraft_engine::Edit::SetAnnotationContents { page: annotation.page, index: annotation.index, text: "second".to_owned() })
+            .is_ok()
+    );
+    assert_eq!(ada.view().annotation(&name).and_then(|annotation| annotation.contents.clone()).as_deref(), Some("second"));
+
+    assert!(!ada.undo().expect("the undo runs").is_empty());
+    assert_eq!(ada.view().annotation(&name).and_then(|annotation| annotation.contents.clone()).as_deref(), Some("first"));
+    assert!(ada.can_redo());
+    assert!(!ada.redo().expect("the redo runs").is_empty());
+    assert_eq!(ada.view().annotation(&name).and_then(|annotation| annotation.contents.clone()).as_deref(), Some("second"));
+    assert!(!ada.can_redo() && ada.can_undo());
+    let _ = ada.undo().expect("the second undo runs");
+    assert_eq!(ada.view().annotation(&name).and_then(|annotation| annotation.contents.clone()).as_deref(), Some("first"));
+}
+
+#[test]
+fn a_multi_page_delete_undoes_and_redoes() {
+    use crate::replica::{PdfReplica, Replica};
+
+    let hub = Arc::new(MockHub::new());
+    let mut ada = PdfReplica::new(live_session(&hub, Access::Edit, "ada", Join::New), open(3)).expect("Ada joins");
+    ada.submit(&pdfcraft_engine::Edit::DeletePages { pages: vec![0, 2] }).expect("the delete reaches the room");
+    assert_eq!(ada.view().pages.len(), 1);
+    assert_eq!(ada.undo().expect("the undo runs").len(), 2, "one window edit per restored page");
+    assert_eq!(ada.view().pages.len(), 3);
+    assert_eq!(ada.redo().expect("the redo runs").len(), 1);
+    assert_eq!(ada.view().pages.len(), 1, "the redo deletes both pages again");
+}
+
+#[test]
+fn a_template_page_and_a_replaced_page_undo_and_redo_in_the_room() {
+    use crate::replica::{PdfReplica, Replica};
+
+    let hub = Arc::new(MockHub::new());
+    let mut ada = PdfReplica::new(
+        live_session(&hub, Access::Edit, "ada", Join::New),
+        PdfAdapter::open("template.pdf", template_fixture()).expect("the template fixture opens"),
+    )
+    .expect("Ada joins");
+
+    assert!(ada.submit(&pdfcraft_engine::Edit::SpawnTemplate { name: "Blank".to_owned(), at: 0, rename: false }).is_ok());
+    assert_eq!(ada.view().pages.len(), 2);
+    assert_eq!(ada.undo().expect("the spawn's undo runs").len(), 1);
+    assert_eq!(ada.view().pages.len(), 1, "the spawned page is gone");
+    assert_eq!(ada.redo().expect("the spawn's redo runs").len(), 1);
+    assert_eq!(ada.view().pages.len(), 2, "the spawned page is back");
+
+    let mut ada =
+        PdfReplica::new(live_session(&Arc::new(MockHub::new()), Access::Edit, "ada-2", Join::New), open(3)).expect("Ada joins a fresh room");
+    assert!(ada.base().expect("the base saves").windows(6).any(|window| window == b"Page 1"));
+    assert!(ada.submit(&replace_edit(other_fixture())).is_ok());
+    assert!(ada.base().expect("the base saves").windows(5).any(|window| window == b"Other"));
+    assert!(!ada.undo().expect("the replace's undo runs").is_empty());
+    assert!(ada.base().expect("the base saves").windows(6).any(|window| window == b"Page 1"), "the undo put the old pages back");
+    assert!(!ada.redo().expect("the replace's redo runs").is_empty());
+    assert!(ada.base().expect("the base saves").windows(5).any(|window| window == b"Other"), "the redo replaced them again");
 }

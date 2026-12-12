@@ -35,6 +35,13 @@ pub const MAX_DEST_NAME_BYTES: usize = 128;
 /// One page-label prefix.
 pub const MAX_PAGE_LABEL_BYTES: usize = 1024;
 
+/// A document-level name: a page template's name, or the file a Replace Pages change reads.
+pub const MAX_DOCUMENT_NAME_BYTES: usize = 256;
+
+/// The largest font size a text box change may carry, in points. A local mark and a body read
+/// from the wire are refused over it alike.
+pub const MAX_FONT_SIZE_PT: f64 = 1000.0;
+
 /// A link's URI.
 pub const MAX_LINK_URI_BYTES: usize = 2048;
 
@@ -182,6 +189,7 @@ impl PdfSchema {
         Bound { kind: Kind::OutlineItem, property: Property::Depth, unit: Unit::Count, max: MAX_OUTLINE_DEPTH },
         Bound { kind: Kind::Dest, property: Property::Name, unit: Unit::Bytes, max: MAX_DEST_NAME_BYTES },
         Bound { kind: Kind::PageLabel, property: Property::Prefix, unit: Unit::Bytes, max: MAX_PAGE_LABEL_BYTES },
+        Bound { kind: Kind::Document, property: Property::Name, unit: Unit::Bytes, max: MAX_DOCUMENT_NAME_BYTES },
         Bound { kind: Kind::PageLabel, property: Property::Ranges, unit: Unit::Count, max: MAX_PAGE_LABEL_RANGES },
         Bound { kind: Kind::Link, property: Property::Uri, unit: Unit::Bytes, max: MAX_LINK_URI_BYTES },
         Bound { kind: Kind::Link, property: Property::Links, unit: Unit::Count, max: MAX_LINKS_PER_PAGE },
@@ -226,6 +234,15 @@ impl PdfSchema {
         }
         Ok(())
     }
+
+    /// Refuse a font size outside the model's range (finite and in `(0, MAX_FONT_SIZE_PT]`).
+    pub fn check_font_size(size: f64) -> Result<(), AdapterError> {
+        if size.is_finite() && size > 0.0 && size <= MAX_FONT_SIZE_PT {
+            Ok(())
+        } else {
+            Err(AdapterError::Invalid(format!("the font size {size} is outside 0..={MAX_FONT_SIZE_PT} pt")))
+        }
+    }
 }
 
 /// What a refusal calls the property.
@@ -268,7 +285,7 @@ mod tests {
     fn every_bounded_kind_has_a_parent_and_the_page_copy_is_the_rfc_limit() {
         for bound in PdfSchema::BOUNDS {
             assert!(
-                PdfSchema::contains(Kind::Document, bound.kind) || !PdfSchema::parents(bound.kind).is_empty(),
+                bound.kind == Kind::Document || PdfSchema::contains(Kind::Document, bound.kind) || !PdfSchema::parents(bound.kind).is_empty(),
                 "{} has no parent",
                 bound.kind.name()
             );

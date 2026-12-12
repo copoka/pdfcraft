@@ -14,8 +14,10 @@
 //! - [`view`] — `PdfView`: a document's merge-class projection (pages, comments, form fields, the
 //!   outline) as a replica sees it.
 //! - [`change`] — `PdfChange`: the merge-class mapping both ways, with the wire names the branch
-//!   asserts stable, plus the structural page changes the ported cases need. A page copy travels
-//!   whole (base64 in the body), so every replica inserts the same page.
+//!   asserts stable, plus the structural page, template and replace changes the ported cases need.
+//!   A page copy travels whole (base64 in the body), so every replica inserts the same page.
+//!   Increment 1.17 adds text boxes, a fill and border style, template spawn/show/hide and
+//!   Replace Pages, and [`PdfChange::check`](change::PdfChange::check) is their one bounds gate.
 //! - [`apply`] — `PdfAdapter`: `apply` glue through `Session::apply`. A comment is addressed by
 //!   `/NM` (ADR-0002), so the named engine edits (`AddAnnotationNamed`, `ReplyToAnnotationNamed`,
 //!   `SetAnnotationStatusNamed`) write the name the room accepted on every replica.
@@ -32,7 +34,8 @@
 //!   publication queue, with `from_copy` for a restart that read `CABINET` (increment 1.13).
 //! - [`replica`] — the app's edit path through the room: a window `Edit` becomes a change the
 //!   session submits, the session's replica applies it, and the window applies the edit the room
-//!   accepted; a remote entry comes back as the edit that shows it (increment 1.15).
+//!   accepted; a remote entry comes back as the edit that shows it (increment 1.15). The room's
+//!   per-user Undo and Redo are new operations, never snapshots (increments 1.16 and 1.17).
 //!
 //! Two properties are the whole `Texts` surface here (adapters.md §3): a comment body
 //! (`annotation.set_contents`) and a form-field value (`field.set_value`). Both are edited through

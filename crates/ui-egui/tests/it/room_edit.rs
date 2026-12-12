@@ -124,3 +124,34 @@ fn the_rooms_undo_takes_back_the_windows_own_edit_and_not_a_peers() {
     let authors: Vec<&str> = kept.annotations.iter().filter_map(|annotation| annotation.author.as_deref()).collect();
     assert_eq!(authors, vec!["Bo"], "Bo's replica applied the delete and kept his own note");
 }
+
+#[test]
+fn the_rooms_redo_puts_the_windows_undo_back_and_not_a_peers() {
+    let hub = Arc::new(MockHub::new());
+    let mut bo = PdfReplica::new(
+        PdfSession::join(Arc::clone(&hub), DocumentId::new("room-edit"), "Bo", Access::Edit, Join::New).expect("Bo joins"),
+        PdfAdapter::open("bo.pdf", crate::support::fixtures::pdf_pages(1)).expect("Bo's replica opens"),
+    )
+    .expect("Bo's replica joins the room");
+    let mut h = harness(Arc::clone(&hub), DocumentId::new("room-edit"));
+    let ctx = h.ctx.clone();
+
+    // Bo's note is the peer's; Ada's own note is the step her Undo and Redo take.
+    bo.submit(&note("from Bo", "Bo")).expect("Bo's note reaches the relay");
+    assert_eq!(h.state_mut().poll_room_edits(&ctx), 1, "the window shows Bo's note");
+    assert!(h.state_mut().apply_edit(&ctx, note("from Ada", "Ada")), "Ada's note reaches the room");
+    assert!(h.state_mut().views[0].replica().as_ref().is_some_and(|replica| replica.can_undo()));
+
+    h.state_mut().undo(&ctx);
+    let id = h.state().views[0].id;
+    let authors: Vec<&str> =
+        h.state().session.get(id).expect("the window's document").info.annotations.iter().filter_map(|a| a.author.as_deref()).collect();
+    assert_eq!(authors, vec!["Bo"], "Undo took back only Ada's note");
+    assert!(h.state().views[0].replica().as_ref().is_some_and(|replica| replica.can_redo()));
+
+    h.state_mut().redo(&ctx);
+    let authors: Vec<&str> =
+        h.state().session.get(id).expect("the window's document").info.annotations.iter().filter_map(|a| a.author.as_deref()).collect();
+    assert_eq!(authors, vec!["Bo", "Ada"], "Redo put Ada's note back and left Bo's");
+    assert!(!h.state().views[0].replica().as_ref().is_some_and(|replica| replica.can_redo()));
+}

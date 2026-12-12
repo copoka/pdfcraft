@@ -57,6 +57,9 @@ pub trait DocSchema {
 
 impl DocSchema for PdfSchema {
     fn body(&self, change: &PdfChange) -> Result<Body, AdapterError> {
+        // The bounds are enforced before serialising, so a locally built change fails where a
+        // body read from the wire fails.
+        change.check()?;
         let payload = serde_json::to_vec(&change.to_value()).map_err(|error| AdapterError::Invalid(error.to_string()))?;
         Ok(match change.class() {
             ChangeClass::Merge => Body::Crdt { kind: MERGE_KIND.to_owned(), payload },

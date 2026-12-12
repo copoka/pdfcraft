@@ -416,13 +416,24 @@ impl PdfCraftApp {
         }
         // A document whose edit path joined the room undoes its own last edit as a new operation:
         // the room's document is the authority, so there is no local snapshot to replay and
-        // another participant's edit is never taken back by this Undo.
-        if undo && self.views.get(i).is_some_and(|view| view.replica.as_ref().is_some_and(|replica| replica.can_undo())) {
-            let undone = match self.views.get_mut(i).and_then(|view| view.replica.as_mut()) {
-                Some(replica) => replica.undo(),
+        // another participant's edit is never taken back by this Undo. Redo submits the change
+        // the Undo took back, likewise as a new operation and never a peer's.
+        let room_step = self
+            .views
+            .get(i)
+            .is_some_and(|view| view.replica.as_ref().is_some_and(|replica| if undo { replica.can_undo() } else { replica.can_redo() }));
+        if room_step {
+            let stepped = match self.views.get_mut(i).and_then(|view| view.replica.as_mut()) {
+                Some(replica) => {
+                    if undo {
+                        replica.undo()
+                    } else {
+                        replica.redo()
+                    }
+                }
                 None => return,
             };
-            match undone {
+            match stepped {
                 Ok(edits) if !edits.is_empty() => {
                     let label = edits.last().map(|edit| edit.label());
                     for edit in edits {
@@ -433,10 +444,14 @@ impl PdfCraftApp {
                     }
                     if let Some(label) = label {
                         let label = crate::i18n::edit_label(&label);
-                        self.notify_fmt("Undid {label}", &[("label", &label)]);
+                        if undo {
+                            self.notify_fmt("Undid {label}", &[("label", &label)]);
+                        } else {
+                            self.notify_fmt("Redid {label}", &[("label", &label)]);
+                        }
                     }
                 }
-                Ok(_) => self.notify_error(pdfcraft_engine::EditError::NothingToUndo),
+                Ok(_) => self.notify_error(if undo { pdfcraft_engine::EditError::NothingToUndo } else { pdfcraft_engine::EditError::NothingToRedo }),
                 Err(error) => self.notify_error(error),
             }
             return;
