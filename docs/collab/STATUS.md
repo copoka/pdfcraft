@@ -6759,8 +6759,9 @@ one dispatch attempt on 2026-12-12 answered `422 Actions has been disabled for t
 
 The contracts PR RFC-0020 asked for now exists, so increment 2 has a target to build against:
 `crates/live` (`craft-live`) on `feat/live-session-contracts` (`bd573ed6ab`, branch base the fork
-main `0a9d1f48` because a new-file branch is what the deploy key can push). Twelve files, 1492
-lines, no dependency. It carries `Session` (ordered submission, opaque scope locks with
+main `0a9d1f48`, because a branch touching no workflow file is what the deploy key can push).
+Twelve files, 1492 lines, no dependency; the only tracked file outside `crates/live` is the
+four-line `Cargo.lock` workspace-member entry. It carries `Session` (ordered submission, opaque scope locks with
 TTL/refresh, lock-free `crdt.*` passthrough, joins reconciled with the persistent counter,
 relay-granted replica spaces, opaque frames, the document id as the room key), `Presence`
 (latest-wins per peer and kind, allowed without edit permission, never persisted), `Invites`
