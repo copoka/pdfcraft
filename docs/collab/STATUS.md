@@ -6749,5 +6749,6 @@ record) change no code.
 `origin/main` moved to `4ba163843` (two README docs commits) and is merged as `c78390cb4`
 (0 behind, 16 ahead); the fork PR `copoka/pdfcraft#2` carries the same tree. Next: the contracts
 PR's session and presence surface replaces `PresenceView::set_peers`/`set_sync` with the live
-feed; increment 2 (`DocSchema`/`HubAdapter`) still waits for it. Fork Actions stay disabled (item
-`pdfcraft-fork-actions-disabled`).
+feed; increment 2 (`DocSchema`/`HubAdapter`) still waits for it. Fork Actions stay disabled:
+one dispatch attempt on 2026-12-12 answered `422 Actions has been disabled for this repository`
+(item `pdfcraft-fork-actions-disabled`).
