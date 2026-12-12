@@ -7094,7 +7094,8 @@ room; a commenter's refusal; bounds in `schema.rs`/`change.rs`), ui-egui it 1730
 including a window page change reaching the other replica). Gate on `agents` (`CRAFT_I18N_DIR`,
 `CRAFT_FONTS_DIR`): fmt and `metadata --locked` clean, clippy `-D warnings` for the adapter and
 ui-egui, `cargo xtask layers` 40 crates OK. `.github` and the `bd573ed6` pin are untouched;
-`origin/main` is 0 behind (the 2026-12-12 `47c819e66` UI fix merged in).
+`origin/main` is 0 behind (the 2026-12-12 `47c819e66` UI fix merged in). A fork `ci.yml` dispatch
+answered `422 Actions has been disabled for this repository`, so the host gate is the only one.
 
 Next: move the pin to `#8139`'s merge commit when it lands; then a template's own page as a
 revision and the remaining control plane.
