@@ -7148,12 +7148,13 @@ copy whose digest is not ours. `CabinetLink::commit_at` names the base's own ver
 republished base carries the interrupted attempt's key.
 
 Tests: adapter 77/77 (reopen; torn tail, corrupt record and `CURRENT` refused; truncate; a base
-ahead of the cabinet republished after a restart; order — lost base first, superseded middle
-dropped; stale etag empties the queue; an external change refused before the base is written),
-organize 252/252, ui-egui it 1731/1731 (9 ignored). Gate on `agents`: fmt and `metadata --locked`
+ahead of the cabinet republished on restart; order — lost base first, superseded middle dropped;
+stale etag empties the queue; an external change refused before the base is written), organize
+252/252, ui-egui it 1731/1731 (9 ignored). Gate on `agents`: fmt and `metadata --locked`
 clean, clippy `-D warnings` for the adapter and ui-egui, `cargo xtask layers` 40 crates OK; the
 `--lib` red is the known `open_worker` LibreOffice case. `.github` and the `bd573ed6` pin are
-untouched; the fork `ci.yml` dispatch still answers `422 Actions has been disabled`.
+untouched; `origin/main` is 0 behind (`8f5d083a4` and then `581296017` merged during the pass);
+the fork `ci.yml` dispatch still answers `422 Actions has been disabled`.
 
 Next: mount `Control` behind the daemon's room loop (the socket/host-bridge app is still on
 `feature/realtime-collaboration`) and move the pin when `#8139` lands (still OPEN, 2026-12-12).
