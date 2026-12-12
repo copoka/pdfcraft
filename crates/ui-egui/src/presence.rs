@@ -1,0 +1,471 @@
+//! Who else is in the document, and what the shared session lets this reader do.
+//!
+//! This is the presence/UX half of the RFC-0020 adapter (`docs/collab/adapters.md` §2), app-side
+//! and protocol-free. A live session hands its ephemeral, never-journaled presence here: each
+//! peer's display name, role, page and the rectangles that peer has selected, in the page's own
+//! view-space points. Nothing on this surface edits the document; a writer's operations are the
+//! adapter's business.
+//!
+//! The default is a reader alone: [`PresenceView::single`] has no local participant, so the
+//! participants row draws nothing and [`paint_remote`] returns before touching the page. A
+//! single-user document therefore looks and behaves exactly as it did before this module existed.
+//! A peer colour comes from the identifier through [`craft_ui::presence::colour_for`], the same
+//! function the shared badge uses, so a cursor and its badge agree without passing state.
+
+use craft::pages::ui::PlacedPage;
+use egui::accesskit::Role as A11yRole;
+use egui::{Align, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+
+use crate::canvas::PageXform;
+
+/// What a person is allowed to do in the room. Server-enforced: this is the label and the gate
+/// the interface shows, never the authority (RFC-0020 surface 6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Role {
+    /// Sees the document and everyone's presence; changes nothing.
+    Viewer,
+    /// Annotates and fills forms; the page tree stays untouched.
+    Commenter,
+    /// Changes everything, pages included.
+    Editor,
+    /// Everything, and the session's lifecycle. A single-user document is its owner's.
+    #[default]
+    Owner,
+}
+
+impl Role {
+    /// The English source string, a catalog key.
+    pub fn key(self) -> &'static str {
+        match self {
+            Role::Viewer => "Viewer",
+            Role::Commenter => "Commenter",
+            Role::Editor => "Editor",
+            Role::Owner => "Owner",
+        }
+    }
+
+    /// The role as the interface names it.
+    pub fn label(self) -> &'static str {
+        crate::i18n::t(self.key())
+    }
+
+    /// Whether this role may change the document at all.
+    pub fn can_edit(self) -> bool {
+        matches!(self, Role::Editor | Role::Owner)
+    }
+
+    /// Whether this role may add annotations and form values.
+    pub fn can_comment(self) -> bool {
+        !matches!(self, Role::Viewer)
+    }
+}
+
+/// A selection on one page, in that page's view-space points (`x0, y0, x1, y1`, y down). A text
+/// selection is a list of line rectangles, as the branch's geometric model carries it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Selection {
+    /// 0-based page index, as the adapter addresses pages.
+    pub page: usize,
+    /// The selected rectangles on that page, in view space.
+    pub rects: Vec<[f32; 4]>,
+}
+
+/// Somebody else in the document right now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Peer {
+    /// The session's identifier for the person; the source of their colour.
+    pub id: String,
+    /// A display name, never an identity.
+    pub name: String,
+    /// What they may do here.
+    pub role: Role,
+    /// Their current page, 0-based.
+    pub page: usize,
+    /// What they have selected, when the session reports it.
+    pub selection: Option<Selection>,
+}
+
+impl Peer {
+    /// A peer with nothing selected.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, role: Role, page: usize) -> Self {
+        Peer { id: id.into(), name: name.into(), role, page, selection: None }
+    }
+
+    /// This peer's colour, shared with the badge the framework draws.
+    pub fn colour(&self) -> Color32 {
+        craft_ui::presence::colour_for(&self.id)
+    }
+}
+
+/// The interface role a contract access grants. The relay decides the access; this only names it.
+pub(crate) fn role_of(access: pdfcraft_collab_adapter::Access) -> Role {
+    match access {
+        pdfcraft_collab_adapter::Access::View => Role::Viewer,
+        pdfcraft_collab_adapter::Access::Comment => Role::Commenter,
+        pdfcraft_collab_adapter::Access::Edit => Role::Editor,
+    }
+}
+
+/// A participant of the live room (`pdfcraft_collab_adapter::RoomPeer`) as the pane draws it.
+/// A peer that has published no page yet shows the first page: the row's number is cosmetic, the
+/// page it names is the last one the session carried.
+fn peer_of(peer: &pdfcraft_collab_adapter::RoomPeer) -> Peer {
+    Peer {
+        id: peer.id.clone(),
+        name: peer.name.clone(),
+        role: role_of(peer.access),
+        page: peer.page.unwrap_or(0),
+        selection: peer.selection.as_ref().map(|selection| Selection { page: selection.page, rects: selection.rects.clone() }),
+    }
+}
+
+/// The local participant: who is reading this document and what they may do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Local {
+    pub id: String,
+    pub name: String,
+    pub role: Role,
+    /// Their current page, 0-based.
+    pub page: usize,
+}
+
+/// How the live connection is doing. `Offline` is also the local, single-user state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SyncState {
+    /// No live session.
+    #[default]
+    Offline,
+    /// A session is being established.
+    Connecting,
+    /// Connected and receiving everyone's presence.
+    Live,
+    /// The last connection failed; the text says why.
+    Error(String),
+}
+
+/// The presence surface of one open document.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PresenceView {
+    me: Option<Local>,
+    peers: Vec<Peer>,
+    sync: SyncState,
+}
+
+impl PresenceView {
+    /// A reader alone: no row, no remote paint, no status line.
+    pub fn single() -> Self {
+        Self::default()
+    }
+
+    /// Join a live room as `name` with `role`. The session is not connected yet.
+    pub fn join(name: impl Into<String>, role: Role) -> Self {
+        PresenceView { me: Some(Local { id: "local".to_owned(), name: name.into(), role, page: 0 }), peers: Vec::new(), sync: SyncState::Connecting }
+    }
+
+    /// Whether a live room is in play. A single-user document is not.
+    pub fn is_shared(&self) -> bool {
+        self.me.is_some()
+    }
+
+    /// The local participant, when the document is in a shared room.
+    pub fn me(&self) -> Option<&Local> {
+        self.me.as_ref()
+    }
+
+    /// Everybody else, as the session last reported them.
+    pub fn peers(&self) -> &[Peer] {
+        &self.peers
+    }
+
+    /// The connection's state.
+    pub fn sync(&self) -> &SyncState {
+        &self.sync
+    }
+
+    /// Replace the room's other participants. Their selections travel with them; nothing is journaled.
+    pub fn set_peers(&mut self, peers: Vec<Peer>) {
+        self.peers = peers;
+    }
+
+    /// Report the connection's state.
+    pub fn set_sync(&mut self, sync: SyncState) {
+        self.sync = sync;
+    }
+
+    /// Fill the pane from a joined session's room (`PdfSession::room`): the peers, each one's
+    /// latest page and selection, and the connection as `Live`. The local identity and page come
+    /// from the join; the local role stays what the app granted, never what a snapshot implies.
+    ///
+    /// This is the live feed: a room that fails to read takes [`PresenceView::sync_failed`], so
+    /// the row says why instead of showing a stale `Live`.
+    pub fn sync_room(&mut self, room: &pdfcraft_collab_adapter::Room) {
+        let Some(me) = &mut self.me else { return };
+        me.id = room.me.id.clone();
+        me.name = room.me.name.clone();
+        if let Some(page) = room.me.page {
+            me.page = page;
+        }
+        self.set_peers(room.peers.iter().map(peer_of).collect());
+        self.set_sync(SyncState::Live);
+    }
+
+    /// The relay could not hand the room over; the row carries the reason.
+    pub fn sync_failed(&mut self, error: impl Into<String>) {
+        self.set_sync(SyncState::Error(error.into()));
+    }
+
+    /// The local reader's page changed. A single-user view ignores it.
+    pub fn set_page(&mut self, page: usize) {
+        if let Some(me) = &mut self.me {
+            me.page = page;
+        }
+    }
+
+    /// The local reader's role changed (the server refused or granted an edit, or the cabinet
+    /// revoked access). A single-user view is its owner's.
+    pub fn set_role(&mut self, role: Role) {
+        if let Some(me) = &mut self.me {
+            me.role = role;
+        }
+    }
+
+    /// The local reader's role, `None` when alone.
+    pub fn role(&self) -> Option<Role> {
+        self.me.as_ref().map(|me| me.role)
+    }
+
+    /// Whether the local reader may change the document. Alone, the answer is yes, as before.
+    pub fn can_edit(&self) -> bool {
+        self.me.as_ref().is_none_or(|me| me.role.can_edit())
+    }
+
+    /// Whether the local reader may annotate. Alone, the answer is yes, as before.
+    pub fn can_comment(&self) -> bool {
+        self.me.as_ref().is_none_or(|me| me.role.can_comment())
+    }
+
+    /// The mark the row shows a restricted reader: [`Role::Viewer`] and [`Role::Commenter`] may not
+    /// touch the page tree, and the interface says so before a click is refused.
+    pub fn restriction(&self) -> Option<&'static str> {
+        match self.me.as_ref()?.role {
+            Role::Viewer => Some(crate::i18n::t("View only")),
+            Role::Commenter => Some(crate::i18n::t("Comment only")),
+            Role::Editor | Role::Owner => None,
+        }
+    }
+}
+
+/// The participants row above the Comments panel: who is here, their role and page, the
+/// connection's state, and the local reader's restriction when there is one.
+///
+/// Draws nothing at all in a single-user document; the Comments panel keeps the height and the
+/// layout it had.
+pub fn participants_row(ui: &mut Ui, presence: &PresenceView) {
+    let Some(me) = presence.me() else { return };
+    let heading = crate::i18n::t("Participants");
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(heading).strong());
+        ui.label(RichText::new((presence.peers().len() + 1).to_string()).weak());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(mark) = presence.restriction() {
+                ui.label(RichText::new(mark).small().strong());
+            }
+            sync_indicator(ui, presence.sync());
+        });
+    });
+    ui.scope_builder(UiBuilder::new().id_salt("presence-participants").accessibility_role(A11yRole::List).accessibility_label(heading), |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        participant(ui, &me.id, &me.name, me.role, me.page, true);
+        for peer in presence.peers() {
+            participant(ui, &peer.id, &peer.name, peer.role, peer.page, false);
+        }
+    });
+    ui.add_space(4.0);
+    ui.separator();
+}
+
+/// One person's row: a colour dot, a name, their role and page. The row is a list item named by
+/// the person, so a screen reader can announce the list and each participant.
+fn participant(ui: &mut Ui, id: &str, name: &str, role: Role, page: usize, me: bool) {
+    ui.scope_builder(UiBuilder::new().id_salt(("presence-participant", id)).accessibility_role(A11yRole::ListItem).accessibility_label(name), |ui| {
+        ui.horizontal(|ui| {
+            let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 4.0, craft_ui::presence::colour_for(id));
+            ui.label(RichText::new(name).strong());
+            if me {
+                ui.label(RichText::new(crate::i18n::t("(you)")).weak());
+            }
+            ui.label(RichText::new(role.label()).weak());
+            ui.label(RichText::new(page_label(page)).weak());
+        });
+    });
+}
+
+/// "Page 7" for a 0-based page index.
+fn page_label(page: usize) -> String {
+    let number = (page + 1).to_string();
+    crate::i18n::fmt(crate::i18n::t("Page {n}"), &[("n", &number)])
+}
+
+/// The connection's state as a line with a coloured dot, announced as a status.
+pub fn sync_indicator(ui: &mut Ui, sync: &SyncState) {
+    let (text, colour) = match sync {
+        SyncState::Offline => (crate::i18n::t("Offline").to_owned(), Color32::from_rgb(128, 128, 128)),
+        SyncState::Connecting => (crate::i18n::t("Connecting…").to_owned(), Color32::from_rgb(190, 140, 40)),
+        SyncState::Live => (crate::i18n::t("Live").to_owned(), Color32::from_rgb(46, 160, 67)),
+        SyncState::Error(why) => {
+            let text = crate::i18n::fmt(crate::i18n::t("Sync error: {why}"), &[("why", why)]);
+            (text, Color32::from_rgb(200, 60, 60))
+        }
+    };
+    ui.scope_builder(UiBuilder::new().id_salt("presence-sync").accessibility_role(A11yRole::Status).accessibility_label(text.clone()), |ui| {
+        ui.horizontal(|ui| {
+            let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 4.0, colour);
+            ui.label(RichText::new(&text).small());
+        });
+    });
+}
+
+/// Paint every peer's selection on the page it belongs to: a tinted, outlined rectangle and the
+/// peer's name over the first line. A single-user document paints nothing.
+///
+/// The rectangles are view-space points, so the page's own `/Rotate`, the view's rotation and the
+/// zoom all come from [`PageXform`]; nothing here stores screen coordinates between passes.
+pub fn paint_remote(ui: &Ui, pages: &[PlacedPage], rotation: u16, sizes: &[(f32, f32)], presence: &PresenceView) {
+    if !presence.is_shared() {
+        return;
+    }
+    let painter = ui.painter();
+    for peer in presence.peers() {
+        let Some(selection) = peer.selection.as_ref() else { continue };
+        let Some(placed) = pages.iter().find(|p| p.page == selection.page) else { continue };
+        let Some(size) = sizes.get(selection.page).copied() else { continue };
+        let xf = PageXform::of(placed, rotation, size);
+        let colour = peer.colour();
+        let rects = selection_rects(&xf, placed.rect, selection);
+        let Some(first) = rects.first() else { continue };
+        peer_tag(painter, placed, *first, &peer.name, colour);
+        for screen in rects {
+            painter.rect_filled(screen, 2.0, colour.gamma_multiply(0.18));
+            painter.rect_stroke(screen, 2.0, Stroke::new(1.0, colour), egui::StrokeKind::Inside);
+        }
+    }
+}
+
+/// The peer's name over (or under) the first rectangle of their selection, kept on the page.
+fn peer_tag(painter: &egui::Painter, placed: &PlacedPage, anchor: Rect, name: &str, colour: Color32) {
+    let galley = painter.layout_no_wrap(name.to_owned(), FontId::proportional(11.0), Color32::WHITE);
+    let size = galley.size() + vec2(8.0, 2.0);
+    let mut at = pos2(anchor.left(), anchor.top() - size.y - 2.0);
+    if at.y < placed.rect.top() {
+        at.y = anchor.bottom() + 2.0;
+    }
+    at.x = at.x.clamp(placed.rect.left(), (placed.rect.right() - size.x).max(placed.rect.left()));
+    at.y = at.y.clamp(placed.rect.top(), (placed.rect.bottom() - size.y).max(placed.rect.top()));
+    let tag = Rect::from_min_size(at, size);
+    painter.rect_filled(tag, 3.0, colour);
+    painter.galley(tag.min + vec2(4.0, 1.0), galley, Color32::WHITE);
+}
+
+/// Where a selection's rectangles land on the screen for a placed page. Exposed for tests: the
+/// paint path itself has no other reader.
+fn selection_rects(xf: &PageXform, page_rect: Rect, selection: &Selection) -> Vec<Rect> {
+    selection.rects.iter().map(|r| xf.view_rect(*r).intersect(page_rect)).filter(|r| r.width() > 0.0 && r.height() > 0.0).collect()
+}
+
+/// A remote selection's caret, when one is reported, as a thin rectangle in view space.
+impl Selection {
+    /// The selection as a caret at `at`, for a peer whose selection is a point.
+    pub fn caret(page: usize, at: [f32; 2]) -> Selection {
+        Selection { page, rects: vec![[at[0], at[1], at[0] + 1.0, at[1] + 14.0]] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::Pos2;
+    use egui::accesskit::Role as A11y;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    use super::*;
+
+    fn room() -> PresenceView {
+        let mut view = PresenceView::join("Ada", Role::Editor);
+        view.set_sync(SyncState::Live);
+        view.set_peers(vec![
+            Peer::new("bob", "Bob", Role::Viewer, 2),
+            Peer {
+                id: "cy".to_owned(),
+                name: "Cy".to_owned(),
+                role: Role::Commenter,
+                page: 0,
+                selection: Some(Selection { page: 0, rects: vec![[10.0, 20.0, 60.0, 40.0]] }),
+            },
+        ]);
+        view
+    }
+
+    #[test]
+    fn single_user_draws_no_presence_ui() {
+        let mut h = Harness::new_ui_state(|ui, view: &mut PresenceView| participants_row(ui, view), PresenceView::single());
+        h.run();
+        assert!(h.query_by_role(A11y::List).is_none(), "no list without a room");
+        assert!(h.query_by_label("Participants").is_none());
+    }
+
+    #[test]
+    fn participants_are_a_named_list_with_roles() {
+        let mut h = Harness::new_ui_state(|ui, view: &mut PresenceView| participants_row(ui, view), room());
+        h.run();
+        let list = h.get_by_role_and_label(A11y::List, "Participants");
+        assert_eq!(list.query_all_by_role(A11y::ListItem).count(), 3, "Ada, Bob and Cy");
+        h.get_by_role_and_label(A11y::ListItem, "Ada");
+        h.get_by_role_and_label(A11y::ListItem, "Bob");
+        h.get_by_role_and_label(A11y::ListItem, "Cy");
+        h.get_by_label("Editor");
+        h.get_by_label("Viewer");
+        h.get_by_label("Commenter");
+        h.get_by_label("Page 3");
+    }
+
+    #[test]
+    fn the_connection_state_is_a_status_and_errors_say_why() {
+        let mut view = room();
+        view.set_sync(SyncState::Error("the relay refused the token".to_owned()));
+        let mut h = Harness::new_ui_state(|ui, view: &mut PresenceView| participants_row(ui, view), view);
+        h.run();
+        h.get_by_role_and_label(A11y::Status, "Sync error: the relay refused the token");
+    }
+
+    #[test]
+    fn a_restricted_reader_is_marked_before_a_click_is_refused() {
+        let mut view = room();
+        view.set_role(Role::Viewer);
+        assert!(!view.can_edit() && !view.can_comment());
+        let mut h = Harness::new_ui_state(|ui, view: &mut PresenceView| participants_row(ui, view), view);
+        h.run();
+        h.get_by_label("View only");
+        assert!(h.query_by_label("Comment only").is_none());
+        assert!(PresenceView::single().can_edit(), "alone, the reader edits as before");
+    }
+
+    #[test]
+    fn a_selection_maps_page_points_through_the_page_transform() {
+        let placed = PlacedPage::new(0, Rect::from_min_size(pos2(100.0, 50.0), vec2(300.0, 400.0)), 1.0, (0.0, 400.0));
+        let xf = PageXform::of(&placed, 0, (300.0, 400.0));
+        let selection = Selection { page: 0, rects: vec![[30.0, 40.0, 90.0, 80.0]] };
+        let rects = selection_rects(&xf, placed.rect, &selection);
+        assert_eq!(rects, vec![Rect::from_min_max(Pos2::new(130.0, 90.0), Pos2::new(190.0, 130.0))]);
+    }
+
+    #[test]
+    fn a_selection_outside_the_placed_page_is_not_painted() {
+        let placed = PlacedPage::new(0, Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 400.0)), 1.0, (0.0, 400.0));
+        let xf = PageXform::of(&placed, 0, (300.0, 400.0));
+        let selection = Selection { page: 0, rects: vec![[500.0, 500.0, 600.0, 600.0]] };
+        assert!(selection_rects(&xf, placed.rect, &selection).is_empty());
+    }
+}

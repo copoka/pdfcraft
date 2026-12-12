@@ -1,0 +1,101 @@
+//! The PDF document model as the RFC-0020 collaboration contracts will call it.
+//!
+//! This is increment 1 of the adapter (`docs/collab/adapters.md`): the half of the adapter the
+//! contract will call, and which the closed `feature/realtime-collaboration` branch already
+//! proves. It names no trait, because the live-session contracts PR does not exist yet and a local
+//! `DocSchema`-shaped trait would be another protocol copy (RFC-0040 rule 16). It carries no
+//! envelope, no operation ids and no ordering: those belong to the room, and increment 2 is
+//! `impl DocSchema`/`impl HubAdapter` over this module when the contract lands.
+//!
+//! Four pieces, each a module:
+//!
+//! - [`schema`] — `PdfSchema`: the node kinds, which kind may hold which, and the property bounds
+//!   the protocol and the 160 KiB page channel impose.
+//! - [`view`] — `PdfView`: a document's merge-class projection (pages, comments, form fields, the
+//!   outline) as a replica sees it.
+//! - [`change`] — `PdfChange`: the merge-class mapping both ways, with the wire names the branch
+//!   asserts stable, plus the structural page, template and replace changes the ported cases need.
+//!   A page copy travels whole (base64 in the body), so every replica inserts the same page.
+//!   Increment 1.17 adds text boxes, a fill and border style, template spawn/show/hide and
+//!   Replace Pages, and [`PdfChange::check`](change::PdfChange::check) is their one bounds gate.
+//! - [`apply`] — `PdfAdapter`: `apply` glue through `Session::apply`. A comment is addressed by
+//!   `/NM` (ADR-0002), so the named engine edits (`AddAnnotationNamed`, `ReplyToAnnotationNamed`,
+//!   `SetAnnotationStatusNamed`) write the name the room accepted on every replica.
+//! - [`text`] — the contract's `Texts` path for the two whole-string properties: an edit becomes
+//!   per-character operations, and the mirror that names characters is the app's (increment 1.11).
+//! - [`presence`] — the live room the interface draws: two app-chosen presence kinds, and the
+//!   snapshot a `PdfSession` folds into `Room { me, peers }` (increment 1.9).
+//! - [`transport`] — the app-side driver: `RoomPump` announces the page the reader turns to and
+//!   reads the room on a fixed cadence, feeding the presence pane from a joined session.
+//! - [`commit`] — the cabinet's commit: the callback body `{fileId, bytes, sha256, version,
+//!   expectedVersion}`, the `committed {version, etag}` answer, a stale etag as `409`, the
+//!   [`CabinetLink`](commit::CabinetLink) that keeps the etag the cabinet has (increment 1.12),
+//!   and [`SessionSave`](commit::SessionSave), the Save the app calls: the commit lock and the
+//!   publication queue, with `from_copy` for a restart that read `CABINET` (increment 1.13).
+//! - [`replica`] — the app's edit path through the room: a window `Edit` becomes a change the
+//!   session submits, the session's replica applies it, and the window applies the edit the room
+//!   accepted; a remote entry comes back as the edit that shows it (increment 1.15). The room's
+//!   per-user Undo and Redo are new operations, never snapshots (increments 1.16 and 1.17).
+//! - [`store`] — the daemon's durable room state: `CURRENT`, the versioned base, `journal.jsonl`
+//!   and `CABINET`, replayed on open (increment 1.20).
+//! - [`control`] — the daemon's commit lock and publication queue: a base is written and queued
+//!   under the lock, published after it, retried with the same key and rebuilt from `CURRENT` vs
+//!   `CABINET` on a restart (increment 1.20).
+//! - [`room`] — the daemon's room loop over that control plane: a transport's messages in, the
+//!   replica applied and journaled before the acknowledgement, the forced-commit policy and the
+//!   publication out (increment 1.21). The seam is [`RoomLink`](room::RoomLink), so a socket, a
+//!   host bridge and a test drive the same loop.
+//! - [`host`] — the two hosts that implement that seam (increment 1.22): a desktop loopback
+//!   socket ([`SocketHost`](host::SocketHost)) and the browser's page bridge
+//!   ([`BridgeHost`](host::BridgeHost)), both behind one [`HostTransport`](host::HostTransport);
+//!   [`HostLink`](host::HostLink) answers the peer that wrote and broadcasts an accepted change to
+//!   the others, and [`HostDriver`](host::HostDriver) serves and ticks on the host's clock.
+//!
+//! Two properties are the whole `Texts` surface here (adapters.md §3): a comment body
+//! (`annotation.set_contents`) and a form-field value (`field.set_value`). Both are edited through
+//! `Texts` as per-character operations, so concurrent edits merge instead of one overwriting the
+//! other; the `Texts`-free whole-string change remains only as the resolved write a replica makes.
+//! Page text is not in a session on purpose. An edit the projection cannot represent is refused
+//! at command entry, before the document changes.
+
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+pub mod apply;
+pub mod change;
+pub mod commit;
+pub mod control;
+pub mod host;
+pub mod hub;
+pub mod presence;
+pub mod replica;
+pub mod room;
+pub mod schema;
+pub mod store;
+pub mod text;
+pub mod transport;
+pub mod view;
+
+pub use apply::{Access, AdapterError, Applied, PdfAdapter};
+pub use change::{ChangeClass, Mark, PdfChange, StyleOverride};
+pub use commit::{Cabinet, CabinetError, CabinetLink, CommitRequest, Committed, RoomBase, SaveAnswer, SessionSave, sha256};
+pub use control::{Control, Pending};
+#[cfg(not(target_arch = "wasm32"))]
+pub use host::SocketHost;
+pub use host::{
+    AccessWire, BridgeHost, BridgePeer, HostDriver, HostFrame, HostLink, HostTransport, MAX_FRAME_BYTES, PeerId, PeerMessage, Publication,
+    RoomMessage, Served, TailChange,
+};
+pub use hub::{DocSchema, HubAdapter, MERGE_KIND, PAGE_TREE_SCOPE, PdfSession, TextEdit};
+pub use presence::{PAGE_KIND, PageSelection, Room, RoomPeer};
+pub use replica::{PdfReplica, Replica, Submitted};
+pub use room::{
+    Accepted, CommitPolicy, DEFAULT_COMMIT_BYTES, DEFAULT_COMMIT_IDLE_MS, DEFAULT_COMMIT_OPS, Inbound, JoinAnswer, Outbound, RoomLink, RoomLoop, Seed,
+};
+pub use schema::{Bound, Kind, PdfSchema, Property, Unit};
+pub use store::{CABINET, CURRENT, CabinetCopy, JOURNAL, JournalRecord, Replay, Replayed, Store};
+pub use text::{TEXT_KIND, TextBody, TextTarget};
+pub use transport::{ROOM_INTERVAL, RoomFeed, RoomPump, Step};
+pub use view::{AnnotationNode, FieldNode, OutlineNode, PageNode, PdfView};
+
+#[cfg(test)]
+mod tests;

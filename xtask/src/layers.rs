@@ -83,6 +83,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("ui-common", Class::Layer(7)),
     ("ui-egui", Class::Layer(7)),
     ("automation", Class::Layer(7)),
+    // The PDF projection the collaboration contracts call (RFC-0020 increment 1); it reads the
+    // engine façade and adds no UI.
+    ("collab-adapter", Class::Layer(7)),
     // test support
     ("testkit", Class::Testkit),
     ("oracle", Class::Testkit),
@@ -90,6 +93,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("pdfcraft", Class::Exempt),
     ("cli", Class::Exempt),
     ("web", Class::Exempt),
+    ("ocr-worker", Class::Exempt),
     ("xtask", Class::Exempt),
 ];
 
@@ -104,6 +108,10 @@ pub const SIDEWAYS: &[(&str, &str)] = &[
     ("prepress", "preflight"),
     ("export", "ocr"),
     ("sign", "security"),
+    // The interface draws the adapter's participants row and drives its room (`PdfSession`,
+    // `RoomPump`, the cabinet link). The adapter carries the PDF projection and no UI toolkit, so
+    // this is app policy inside one layer, not a toolkit leak.
+    ("ui-egui", "collab-adapter"),
     ("ui-egui", "ui-common"),
     ("ui-egui", "platform"),
     ("automation", "platform"),
@@ -286,7 +294,7 @@ mod tests {
     fn current_graph_shape_passes() {
         let g = [
             c("pdfcraft-geom", &[]),
-            c("pdfcraft-render", &[("hayro", Normal, false), ("lopdf", Normal, false)]),
+            c("pdfcraft-render", &[("craft-pdf", Normal, false), ("lopdf", Normal, false)]),
             c("pdfcraft-engine", &[("pdfcraft-render", Normal, true)]),
             c("pdfcraft-ui-egui", &[("pdfcraft-engine", Normal, true), ("egui", Normal, false), ("egui_kittest", Dev, false)]),
             c("pdfcraft", &[("pdfcraft-ui-egui", Normal, true)]),
@@ -356,7 +364,7 @@ mod tests {
 
     #[test]
     fn apps_exempt() {
-        for app in ["pdfcraft", "pdfcraft-cli", "pdfcraft-web", "xtask"] {
+        for app in ["pdfcraft", "pdfcraft-cli", "pdfcraft-web", "pdfcraft-ocr-worker", "xtask"] {
             assert!(check(&[c(app, &[("egui", Normal, false), ("pdfcraft-ui-egui", Normal, true)])]).is_empty());
         }
     }
