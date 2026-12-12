@@ -677,3 +677,38 @@ ui-egui, `cargo xtask layers` 40 crates OK. `.github` and the `bd573ed6` pin are
 
 Next: move the pin to `#8139`'s merge commit when it lands; then a template's own page as a
 revision (a page-tree change that names the template's page rather than spawning a copy).
+
+## Increment 1.19: a template's own page as a revision (2026-12-12)
+
+A page template's own page can now be revised in the room by naming it. `PdfChange::ReviseTemplate
+{ name, copy }` (`page.template.revise`, structural) replaces what that page shows — contents,
+resources and boxes — with page 0 of a one-page PDF, as Replace Pages does for a page of the page
+tree. It is the counterpart of `SpawnTemplate`: the copy is not added to the document, the
+template's page itself is rewritten where it lives (hidden in `/Templates` or visible in `/Pages`),
+keeping its name, its place in the name tree and the page's links, comments and form widgets.
+
+The engine gains `Edit::ReviseTemplate { name, bytes }`: the organize half is
+`revise_template(doc, name, src)`, built on the same `replace_shown` helper as `replace_pages` (now
+taking page objects, so a page outside the page tree can be the target). `Session::extract_template`
+returns a one-page PDF of a template's own page (hidden or visible): the revision its undo puts
+back. Bounds are the one gate again: a template name is bounded as a `Document` name, a copy as a
+page copy (160 KiB, `%PDF-`) in `PdfChange::check`, `PdfSchema::body` and the replica's `submit`.
+
+Undo and redo are new operations like the rest: `PdfAdapter::revise_template` keeps the previous
+revision (`Applied::template_copy`) when it fits the channel, and `Replica`'s step submits
+`ReviseTemplate` with those bytes to undo and the forward change to redo. The window's path maps
+`Edit::ReviseTemplate` both ways through `PdfReplica`, so a remote revision arrives as the same
+edit; a commenter is refused before the document changes.
+
+Tests: adapter 72/72 (a revision converging across two replicas, the previous revision kept for
+the undo, a name the document lacks, a copy that is not a PDF, a copy over the bound, a
+commenter's refusal; the room's undo and redo of a revision), organize 252/252, engine 884 + 60,
+ui-egui it 1731/1731 (9 ignored, including a window revision reaching the other replica and the
+shown template page carrying the revision's size). Gate on `agents` (`CRAFT_I18N_DIR`,
+`CRAFT_FONTS_DIR`): fmt and `metadata --locked` clean, clippy `-D warnings` for the adapter and
+ui-egui, `cargo xtask layers` 40 crates OK. `.github` and the `bd573ed6` pin are untouched;
+`origin/main` is 0 behind (the 2026-12-12 `00ac67ae6` merge with the tab glyph fix is in).
+
+Next: move the pin to `#8139`'s merge commit when it lands (it is still OPEN, measured
+2026-12-12); then the remaining control plane (the daemon on `feature/realtime-collaboration`:
+`CURRENT`/`journal.jsonl`, the publication queue and the commit callback).

@@ -7099,3 +7099,30 @@ answered `422 Actions has been disabled for this repository`, so the host gate i
 
 Next: move the pin to `#8139`'s merge commit when it lands; then a template's own page as a
 revision and the remaining control plane.
+
+## Increment 1.19: a template's own page as a revision (2026-12-12)
+
+`PdfChange::ReviseTemplate { name, copy }` (`page.template.revise`) rewrites a page template's own
+page — its contents, resources and boxes — from page 0 of a one-page PDF, naming the template
+rather than adding a copy of it to the page tree. Hidden (`/Templates`) and visible (`/Pages`)
+templates both take it; the page's name, name-tree place and its links, comments and widgets stay.
+The engine gains `Edit::ReviseTemplate { name, bytes }` and `Session::extract_template`, which
+returns a template page as one page's PDF; organize's `replace_shown` now takes page objects, so
+`replace_pages` and `revise_template` share it. Name and copy are bounded by the one gate
+(`PdfChange::check`, `PdfSchema::body`, a replica's `submit`: `Document` name, page copy 160 KiB
+with `%PDF-`). The adapter keeps the previous revision (`Applied::template_copy`) and the room's
+undo submits it as a new `ReviseTemplate`; redo resubmits the forward change. The window's
+`PdfReplica` maps the edit both ways, so a remote revision arrives as the same `Edit`; a commenter
+is refused before the document changes.
+
+Tests: adapter 72/72 (revision across two replicas, the previous revision kept, unknown name, a
+copy that is not a PDF, a copy over the bound, a commenter's refusal; the room's revision undo and
+redo), organize 252/252, engine 884 + 60, ui-egui it 1731/1731 (9 ignored, including a window
+revision reaching the other replica). Gate on `agents` (`CRAFT_I18N_DIR`, `CRAFT_FONTS_DIR`): fmt
+and `metadata --locked` clean, clippy `-D warnings` for the adapter and ui-egui, `cargo xtask
+layers` 40 crates OK. `.github` and the `bd573ed6` pin are untouched; `origin/main` is 0 behind
+(`00ac67ae6` merged in). `#8139` is still OPEN (measured 2026-12-12), so the pin stays.
+
+Next: move the pin when `#8139` lands; then the remaining control plane (the daemon's `CURRENT`/
+`journal.jsonl` store, the publication queue and the commit callback) from
+`feature/realtime-collaboration`.
