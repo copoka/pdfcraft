@@ -720,10 +720,11 @@ The daemon's remainder of §5 is now in this tree, as two modules of the adapter
 `journal.jsonl` and `CABINET`, replays a base plus the typed tail after it, drops a torn last line
 and refuses a corrupt record or marker; `control.rs` is the commit lock (write the base, truncate
 the journal, queue the base snapshot) and the publication after it (oldest first, the same
-idempotency key on a retry, the queue emptied by a `409`, the queue rebuilt from `CURRENT` vs
-`CABINET` on open). `CabinetLink::commit_at` publishes a base at its own version, so a restart
-reproduces the interrupted request. The store is the daemon's state; the window's Save keeps
-`SessionSave`, and a document with no daemon is unchanged.
+idempotency key on a retry, the queue emptied by a `409`, `resolve` naming the copy an operator
+found and the queue rebuilt from `CURRENT` vs `CABINET` on open). `CabinetLink::commit_at`
+publishes a base at its own version, so a restart reproduces the interrupted request. The store is
+the daemon's state; the window's Save keeps `SessionSave`, and a document with no daemon is
+unchanged.
 
 Next: the daemon's room loop over `Control` (socket or host bridge) and the pin move when `#8139`
 lands.
