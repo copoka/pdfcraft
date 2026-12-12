@@ -19,13 +19,17 @@
 //! - [`apply`] — `PdfAdapter`: `apply` glue through `Session::apply`. A comment is addressed by
 //!   `/NM` (ADR-0002), so the named engine edits (`AddAnnotationNamed`, `ReplyToAnnotationNamed`,
 //!   `SetAnnotationStatusNamed`) write the name the room accepted on every replica.
+//! - [`text`] — the contract's `Texts` path for the two whole-string properties: an edit becomes
+//!   per-character operations, and the mirror that names characters is the app's (increment 1.11).
 //! - [`presence`] — the live room the interface draws: two app-chosen presence kinds, and the
 //!   snapshot a `PdfSession` folds into `Room { me, peers }` (increment 1.9).
 //! - [`transport`] — the app-side driver: `RoomPump` announces the page the reader turns to and
 //!   reads the room on a fixed cadence, feeding the presence pane from a joined session.
 //!
 //! Two properties are the whole `Texts` surface here (adapters.md §3): a comment body
-//! (`annotation.set_contents`) and a form-field value (`field.set_value`), both whole strings.
+//! (`annotation.set_contents`) and a form-field value (`field.set_value`). Both are edited through
+//! `Texts` as per-character operations, so concurrent edits merge instead of one overwriting the
+//! other; the `Texts`-free whole-string change remains only as the resolved write a replica makes.
 //! Page text is not in a session on purpose. An edit the projection cannot represent is refused
 //! at command entry, before the document changes.
 
@@ -36,14 +40,16 @@ pub mod change;
 pub mod hub;
 pub mod presence;
 pub mod schema;
+pub mod text;
 pub mod transport;
 pub mod view;
 
 pub use apply::{Access, AdapterError, Applied, PdfAdapter};
 pub use change::{ChangeClass, Mark, PdfChange, StyleOverride};
-pub use hub::{DocSchema, HubAdapter, MERGE_KIND, PAGE_TREE_SCOPE, PdfSession};
+pub use hub::{DocSchema, HubAdapter, MERGE_KIND, PAGE_TREE_SCOPE, PdfSession, TextEdit};
 pub use presence::{PAGE_KIND, PageSelection, Room, RoomPeer};
 pub use schema::{Bound, Kind, PdfSchema, Property, Unit};
+pub use text::{TEXT_KIND, TextBody, TextTarget};
 pub use transport::{ROOM_INTERVAL, RoomFeed, RoomPump, Step};
 pub use view::{AnnotationNode, FieldNode, OutlineNode, PageNode, PdfView};
 

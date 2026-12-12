@@ -11,17 +11,20 @@
 //! The PDF mapping keeps its two classes: a merge-class change (a comment, a reply, a field value)
 //! rides lock-free and is resolved when each replica applies it; a structural page change takes
 //! the page-tree scope for the length of one submission, so two clients cannot renumber pages
-//! concurrently. Presence and the two whole-string text properties use the contract's `Presence`
-//! and `Texts` surfaces unchanged.
+//! concurrently. The two whole-string properties are the contract's `Texts` surface: an edit is
+//! per-character `TextOp`s in `Body::Crdt`, applied through the same engine that resolves them
+//! ([`crate::text`]); only the resolved string reaches the document replica. Presence uses the
+//! contract's `Presence` surface unchanged.
 //!
 //! The pin follows ADR-0016 §3: `craft-live` comes from `copoka/craft-libs` at `bd573ed6`
 //! (PR `storytold/craft-libs#8139`) until that PR lands, recorded in `docs/collab/adapters.md`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_live::{
-    Body, DocumentId, Entry, Join, JoinRequest, Joined, Peer, PeerPresence, Presence, PresenceError, Role, SELECTION, Scope, Sequence,
-    Session as LiveSession, SessionError, SessionId, TextError, TextId, Texts,
+    Body, DocumentId, Entry, Join, JoinRequest, Joined, Peer, PeerPresence, Presence, PresenceError, ReplicaId, Role, SELECTION, Scope, Sequence,
+    Session as LiveSession, SessionError, SessionId, TextError, TextId, TextOp, Texts,
 };
 use serde_json::Value;
 
@@ -29,6 +32,7 @@ use crate::apply::{Access, AdapterError, PdfAdapter};
 use crate::change::{ChangeClass, PdfChange};
 use crate::presence::{self, PAGE_KIND, PageSelection, Room};
 use crate::schema::PdfSchema;
+use crate::text::{self, TextBody, TextTarget};
 
 /// The lock-free kind a merge-class change travels under. The relay never reads the payload.
 pub const MERGE_KIND: &str = "pdf.change";
@@ -96,8 +100,21 @@ pub trait HubAdapter {
     /// Submit one change under this participant's role.
     fn submit(&mut self, change: PdfChange) -> Result<Sequence, AdapterError>;
 
-    /// Apply one sequenced entry to a replica.
-    fn apply_entry(&self, replica: &mut PdfAdapter, entry: &Entry) -> Result<(), AdapterError>;
+    /// Apply one sequenced entry to a replica. A text operation is applied through `Texts` first,
+    /// then the resolved string reaches the replica; a change entry is applied as before.
+    fn apply_entry(&mut self, replica: &mut PdfAdapter, entry: &Entry) -> Result<(), AdapterError>;
+
+    /// Replace a whole-string property through `Texts`. The edit becomes per-character
+    /// operations, each sequenced as a lock-free body; the caller applies the returned entries to
+    /// its own replica, and [`crate::text::inverse`] holds the operations that put it back.
+    fn edit_text(&mut self, target: &TextTarget, from: &str, to: &str) -> Result<TextEdit, AdapterError>;
+
+    /// Put a property back by submitting the inverse operations of an earlier [`TextEdit`].
+    fn undo_text(&mut self, target: &TextTarget, inverse: &[TextOp]) -> Result<Vec<Entry>, AdapterError>;
+
+    /// Read every named text back from the relay into a replica, so a late joiner shows the
+    /// current comment bodies and field values. The count is what was refreshed.
+    fn sync_texts(&mut self, replica: &mut PdfAdapter) -> Result<usize, AdapterError>;
 
     /// Publish ephemeral state; allowed without edit permission.
     fn publish(&self, kind: &str, payload: Vec<u8>) -> Result<(), AdapterError>;
@@ -111,6 +128,16 @@ pub trait HubAdapter {
     fn leave(&mut self) -> Result<(), AdapterError>;
 }
 
+/// A whole-string edit as it reached the relay.
+#[derive(Clone, Debug)]
+pub struct TextEdit {
+    pub target: TextTarget,
+    /// The sequenced lock-free entries, in order, that the author applies to its own replica.
+    pub entries: Vec<Entry>,
+    /// The operations that put the property back if nothing else changed (per-user undo).
+    pub inverse: Vec<TextOp>,
+}
+
 /// A PDF participant joined through the RFC-0020 session contract.
 pub struct PdfSession<H> {
     hub: Arc<H>,
@@ -118,6 +145,13 @@ pub struct PdfSession<H> {
     access: Access,
     joined: Joined,
     sequence: Sequence,
+    /// The replica the relay granted; every text element this session authors is named by it.
+    replica: ReplicaId,
+    /// The next element counter, so two edits of one text never reuse an identifier.
+    next_text: u64,
+    /// The operations this session published or applied, by text: the mirror the layout names
+    /// characters from. The app never looks inside the engine's `TextState`.
+    mirror: HashMap<TextId, Vec<TextOp>>,
 }
 
 impl<H: LiveSession + Presence + Texts> PdfSession<H> {
@@ -125,7 +159,8 @@ impl<H: LiveSession + Presence + Texts> PdfSession<H> {
     pub fn join(hub: Arc<H>, document: DocumentId, display: &str, access: Access, resume: Join) -> Result<Self, AdapterError> {
         let request = JoinRequest { display: display.to_owned(), role: role(access), resume };
         let joined = hub.join(&document, &request).map_err(session_error)?;
-        Ok(Self { hub, document, access, sequence: joined.sequence, joined })
+        let (sequence, replica) = (joined.sequence, joined.replica);
+        Ok(Self { hub, document, access, joined, sequence, replica, next_text: 0, mirror: HashMap::new() })
     }
 
     /// The entries the relay handed over at join, oldest first.
@@ -133,12 +168,52 @@ impl<H: LiveSession + Presence + Texts> PdfSession<H> {
         &self.joined.tail
     }
 
-    /// Apply the join tail to a replica; the count is what was replayed.
-    pub fn replay(&self, replica: &mut PdfAdapter) -> Result<usize, AdapterError> {
-        for entry in &self.joined.tail {
+    /// Apply the join tail to a replica, then refresh the texts the tail does not journal; the
+    /// count is what was replayed.
+    pub fn replay(&mut self, replica: &mut PdfAdapter) -> Result<usize, AdapterError> {
+        let tail = self.joined.tail.clone();
+        for entry in &tail {
             self.apply_entry(replica, entry)?;
         }
-        Ok(self.joined.tail.len())
+        self.sync_texts(replica)?;
+        Ok(tail.len())
+    }
+
+    /// The operations this session knows for a text, as they were published or applied.
+    pub fn mirror(&self, text: &TextId) -> &[TextOp] {
+        self.mirror.get(text).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// The counter the next authored element takes; a test asserts it only grows.
+    pub fn next_element(&self) -> u64 {
+        self.next_text
+    }
+
+    /// A viewer is refused before any relay call, and a commenter may address only an annotation.
+    fn writable(&self, target: &TextTarget) -> Result<(), AdapterError> {
+        if self.access == Access::View || (self.access == Access::Comment && !target.is_annotation()) {
+            return Err(AdapterError::Forbidden);
+        }
+        Ok(())
+    }
+
+    /// Submit the operations one by one and apply each through the relay's `Texts` engine — the
+    /// same surface a replica reads the resolved text back from. The entries are what the room
+    /// broadcasts, so the author applies them like any other replica.
+    fn publish_ops(&mut self, target: &TextTarget, ops: &[TextOp]) -> Result<Vec<Entry>, AdapterError> {
+        let id = target.text_id();
+        let mut entries = Vec::with_capacity(ops.len());
+        for op in ops {
+            let body = TextBody { target: target.clone(), op: *op }.body();
+            let sequence = self.hub.submit(&self.document, &self.joined.session, body.clone()).map_err(session_error)?;
+            self.hub.apply(&self.document, &id, op).map_err(text_error)?;
+            self.mirror.entry(id.clone()).or_default().push(*op);
+            entries.push(Entry { sequence, body });
+        }
+        if let Some(last) = entries.last() {
+            self.sequence = last.sequence;
+        }
+        Ok(entries)
     }
 
     /// Create the text behind a whole-string change, if it is one.
@@ -196,6 +271,9 @@ impl<H: LiveSession + Presence + Texts> HubAdapter for PdfSession<H> {
         if self.access == Access::View || (self.access == Access::Comment && !change.is_annotation()) {
             return Err(AdapterError::Forbidden);
         }
+        if matches!(&change, PdfChange::SetAnnotationContents { .. } | PdfChange::SetFieldValue { .. }) {
+            return Err(AdapterError::Unsupported("a whole-string property travels as `Texts` operations; use `edit_text`".to_owned()));
+        }
         let body = PdfSchema.body(&change)?;
         let sequence = match body {
             Body::Command { scope, payload } => {
@@ -212,9 +290,82 @@ impl<H: LiveSession + Presence + Texts> HubAdapter for PdfSession<H> {
         Ok(sequence)
     }
 
-    fn apply_entry(&self, replica: &mut PdfAdapter, entry: &Entry) -> Result<(), AdapterError> {
+    fn apply_entry(&mut self, replica: &mut PdfAdapter, entry: &Entry) -> Result<(), AdapterError> {
+        if let Some(edit) = TextBody::from_body(&entry.body)? {
+            let id = edit.target.text_id();
+            // The engine behind `Texts` merges the operation, in any order and on a repeat; the
+            // replica then writes the string the relay now holds, never the operation itself.
+            self.hub.apply(&self.document, &id, &edit.op).map_err(text_error)?;
+            self.mirror.entry(id.clone()).or_default().push(edit.op);
+            let value = self.hub.text(&self.document, &id).map_err(text_error)?;
+            return replica.apply(edit.target.resolved(value)).map(|_| ());
+        }
         let change = PdfSchema.change(&entry.body)?;
         replica.apply(change).map(|_| ())
+    }
+
+    fn edit_text(&mut self, target: &TextTarget, from: &str, to: &str) -> Result<TextEdit, AdapterError> {
+        self.writable(target)?;
+        let id = target.text_id();
+        self.hub.create(&self.document, &id).map_err(text_error)?;
+        let held = self.hub.text(&self.document, &id).map_err(text_error)?;
+        let known = self.mirror.get(&id).cloned().unwrap_or_default();
+        let mut before = text::layout(&known);
+        let mut ops = Vec::new();
+        // A fresh text is seeded with the value the document already shows; a text the relay
+        // holds must be one this session saw, or it cannot name the characters an edit deletes.
+        if held.is_empty() && before.is_empty() && !from.is_empty() {
+            let (seed, next) = text::seed(from, self.replica, self.next_text);
+            self.next_text = next;
+            before = text::layout(&seed);
+            ops.extend(seed);
+        }
+        let base: String = before.iter().map(|(_, text)| *text).collect();
+        if base != from {
+            return Err(AdapterError::Invalid(format!("the text `{id}` reads {base:?}, not the value {from:?} this edit starts from")));
+        }
+        let (edit, next) = text::diff(&before, to, self.replica, self.next_text);
+        self.next_text = next;
+        let after: Vec<TextOp> = known.iter().chain(ops.iter()).chain(edit.iter()).copied().collect();
+        let (inverse, next) = text::inverse(&before, &text::layout(&after), self.replica, self.next_text);
+        self.next_text = next;
+        ops.extend(edit);
+        let entries = self.publish_ops(target, &ops)?;
+        Ok(TextEdit { target: target.clone(), entries, inverse })
+    }
+
+    fn undo_text(&mut self, target: &TextTarget, inverse: &[TextOp]) -> Result<Vec<Entry>, AdapterError> {
+        self.writable(target)?;
+        let id = target.text_id();
+        self.hub.create(&self.document, &id).map_err(text_error)?;
+        self.publish_ops(target, inverse)
+    }
+
+    fn sync_texts(&mut self, replica: &mut PdfAdapter) -> Result<usize, AdapterError> {
+        let view = replica.view();
+        let mut targets: Vec<(TextTarget, Option<String>)> = view
+            .annotations
+            .iter()
+            .filter_map(|annotation| {
+                let name = annotation.name.clone()?;
+                Some((TextTarget::Annotation(name), annotation.contents.clone()))
+            })
+            .collect();
+        targets.extend(view.fields.iter().map(|field| (TextTarget::Field(field.name.clone()), field.value.clone())));
+        let mut synced = 0;
+        for (target, current) in targets {
+            let id = target.text_id();
+            match self.hub.text(&self.document, &id) {
+                Ok(value) if current.as_deref() != Some(value.as_str()) => {
+                    replica.apply(target.resolved(value))?;
+                    synced += 1;
+                }
+                Ok(_) => {}
+                Err(TextError::Unknown) => {}
+                Err(error) => return Err(text_error(error)),
+            }
+        }
+        Ok(synced)
     }
 
     fn publish(&self, kind: &str, payload: Vec<u8>) -> Result<(), AdapterError> {

@@ -1,8 +1,9 @@
 //! `apply` glue through `Session::apply`, and the copies a delete keeps for its undo.
 //!
 //! The adapter owns one authoritative document. A change is resolved against the document before
-//! it is written: a comment address that is gone, a parent a structural change removed, or an
-//! `expect` that no longer holds is refused and nothing changes. Delete keeps the annotation body
+//! it is written: a comment address that is gone or a parent a structural change removed is
+//! refused and nothing changes. The two whole-string properties carry no compare-and-set: the
+//! `Texts` path resolves concurrent edits before the write (see [`crate::text`]). Delete keeps the annotation body
 //! (or the page bytes) under a copy token, and `annotation.restore`/`page.restore` put it back as
 //! an ordinary change; the room broadcasts the restored body, which is why a replica can also
 //! apply a restore it never held the token for.
@@ -142,11 +143,11 @@ impl PdfAdapter {
         let stored = matches!(&change, PdfChange::AddAnnotation { .. } | PdfChange::Reply { .. }).then(|| change.to_value());
         let applied = match change {
             PdfChange::AddAnnotation { name, page, mark, style, contents, author } => self.add(name, page, mark, style, contents, author),
-            PdfChange::SetAnnotationContents { name, text, expect } => self.set_contents(name, text, expect),
+            PdfChange::SetAnnotationContents { name, text } => self.set_contents(name, text),
             PdfChange::Reply { name, parent, text, author, state } => self.reply(name, parent, text, author, state),
             PdfChange::DeleteAnnotation { name } => self.delete_annotation(name),
             PdfChange::RestoreAnnotation { copy, body } => self.restore_annotation(copy, body),
-            PdfChange::SetFieldValue { name, value, expect } => self.set_field(name, value, expect),
+            PdfChange::SetFieldValue { name, value } => self.set_field(name, value),
             PdfChange::RotatePage { page, degrees } => self.rotate(page, degrees),
             PdfChange::DeletePage { page } => self.delete_page(page),
             PdfChange::InsertPage { at, copy } => self.insert_page(at, copy),
@@ -183,13 +184,8 @@ impl PdfAdapter {
         Ok(Applied { name: Some(name), ..Applied::default() })
     }
 
-    fn set_contents(&mut self, name: String, text: String, expect: Option<String>) -> Result<Applied, AdapterError> {
-        let (page, index, current) = self.resolve(&name)?;
-        if let Some(expect) = expect
-            && current.as_deref() != Some(expect.as_str())
-        {
-            return Err(AdapterError::Conflict(format!("the comment {name} no longer says what the undo expected")));
-        }
+    fn set_contents(&mut self, name: String, text: String) -> Result<Applied, AdapterError> {
+        let (page, index, _) = self.resolve(&name)?;
         self.write(Edit::SetAnnotationContents { page, index, text })?;
         Ok(Applied::default())
     }
@@ -247,13 +243,8 @@ impl PdfAdapter {
 
     // ── fields ──────────────────────────────────────────────────────────────
 
-    fn set_field(&mut self, name: String, value: String, expect: Option<String>) -> Result<Applied, AdapterError> {
-        let (kind, current) = self.field(&name)?;
-        if let Some(expect) = expect
-            && current != expect
-        {
-            return Err(AdapterError::Conflict(format!("the field {name} no longer holds what the undo expected")));
-        }
+    fn set_field(&mut self, name: String, value: String) -> Result<Applied, AdapterError> {
+        let (kind, _) = self.field(&name)?;
         self.write(Edit::SetFieldValue { name, value: field_value(kind, &value) })?;
         Ok(Applied::default())
     }

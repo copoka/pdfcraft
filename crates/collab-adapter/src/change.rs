@@ -76,8 +76,8 @@ impl StyleOverride {
 pub enum PdfChange {
     /// A new comment, written with this `/NM`.
     AddAnnotation { name: String, page: usize, mark: Mark, style: StyleOverride, contents: String, author: String },
-    /// A comment's text, whole. `expect` makes it a compare-and-set for an undo.
-    SetAnnotationContents { name: String, text: String, expect: Option<String> },
+    /// A comment's text, whole: the resolved write the `Texts` path puts back into a replica.
+    SetAnnotationContents { name: String, text: String },
     /// A reply, or a review-status reply when `state` is set.
     Reply { name: String, parent: String, text: Option<String>, author: String, state: Option<ReviewState> },
     /// Delete a comment; the accepted change keeps a copy for the undo.
@@ -85,8 +85,8 @@ pub enum PdfChange {
     /// Put a deleted comment back: by the copy token the server kept, or by the body the room
     /// broadcast (a replica has the body, not the token).
     RestoreAnnotation { copy: Option<String>, body: Option<Value> },
-    /// A form field's value, whole.
-    SetFieldValue { name: String, value: String, expect: Option<String> },
+    /// A form field's value, whole: the resolved write the `Texts` path puts back into a replica.
+    SetFieldValue { name: String, value: String },
     /// A page's rotation.
     RotatePage { page: usize, degrees: i64 },
     /// Delete one page; the accepted change keeps a copy for the undo.
@@ -146,7 +146,6 @@ impl PdfChange {
             "annotation.set_contents" => Ok(Self::SetAnnotationContents {
                 name: bounded_text(value, "nm", Kind::Annotation, Property::Name)?,
                 text: bounded_text(value, "text", Kind::Annotation, Property::Contents)?,
-                expect: optional_text(value, "expect")?,
             }),
             "annotation.reply" => reply_from(value),
             "annotation.delete" => Ok(Self::DeleteAnnotation { name: bounded_text(value, "nm", Kind::Annotation, Property::Name)? }),
@@ -154,7 +153,6 @@ impl PdfChange {
             "field.set_value" => Ok(Self::SetFieldValue {
                 name: bounded_text(value, "name", Kind::Field, Property::Name)?,
                 value: bounded_text(value, "value", Kind::Field, Property::Value)?,
-                expect: optional_text(value, "expect")?,
             }),
             "page.rotate" | "page.delete" | "page.insert" | "page.duplicate" | "page.restore" => page_from(action, value),
             other => Err(AdapterError::Unsupported(format!("the change `{other}`"))),
@@ -178,7 +176,7 @@ impl PdfChange {
                 body.insert("author".into(), json!(author));
                 Value::Object(body)
             }
-            Self::SetAnnotationContents { name, text, expect } => with_expect(json!({"action": self.action(), "nm": name, "text": text}), expect),
+            Self::SetAnnotationContents { name, text } => json!({"action": self.action(), "nm": name, "text": text}),
             Self::Reply { name, parent, text, author, state } => {
                 let mut body = json!({"action": self.action(), "nm": name, "parent": parent, "author": author});
                 if let Some(state) = state {
@@ -194,7 +192,7 @@ impl PdfChange {
                 (None, Some(body)) => json!({"action": self.action(), "body": body}),
                 (None, None) => json!({"action": self.action()}),
             },
-            Self::SetFieldValue { name, value, expect } => with_expect(json!({"action": self.action(), "name": name, "value": value}), expect),
+            Self::SetFieldValue { name, value } => json!({"action": self.action(), "name": name, "value": value}),
             Self::RotatePage { page, degrees } => json!({"action": self.action(), "page": page, "degrees": degrees}),
             Self::DeletePage { page } => json!({"action": self.action(), "page": page}),
             Self::InsertPage { at, copy } => json!({"action": self.action(), "at": at, "bytes": base64_encode(copy)}),
@@ -272,13 +270,6 @@ fn page_from(action: &str, value: &Value) -> Result<PdfChange, AdapterError> {
     })
 }
 
-fn with_expect(mut body: Value, expect: &Option<String>) -> Value {
-    if let Some(expect) = expect {
-        body["expect"] = json!(expect);
-    }
-    body
-}
-
 fn index(value: &Value, key: &'static str) -> Result<usize, AdapterError> {
     value.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or(AdapterError::Missing(key))
 }
@@ -289,13 +280,6 @@ fn required<'a>(value: &'a Value, key: &'static str) -> Result<&'a Value, Adapte
 
 fn string_field(value: &Value, key: &'static str) -> Result<String, AdapterError> {
     required(value, key)?.as_str().map(str::to_owned).ok_or(AdapterError::Type(key))
-}
-
-fn optional_text(value: &Value, key: &'static str) -> Result<Option<String>, AdapterError> {
-    match value.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(entry) => entry.as_str().map(|text| Some(text.to_owned())).ok_or(AdapterError::Type(key)),
-    }
 }
 
 fn bounded_text(value: &Value, key: &'static str, kind: Kind, property: Property) -> Result<String, AdapterError> {
@@ -585,11 +569,7 @@ mod tests {
                 "annotation.add",
                 Merge,
             ),
-            (
-                PdfChange::SetAnnotationContents { name: "ada-1".into(), text: "hi".into(), expect: Some("hello".into()) },
-                "annotation.set_contents",
-                Merge,
-            ),
+            (PdfChange::SetAnnotationContents { name: "ada-1".into(), text: "hi".into() }, "annotation.set_contents", Merge),
             (
                 PdfChange::Reply { name: "bo-1".into(), parent: "ada-1".into(), text: Some("agreed".into()), author: "bo".into(), state: None },
                 "annotation.reply",
@@ -608,7 +588,7 @@ mod tests {
             ),
             (PdfChange::DeleteAnnotation { name: "ada-1".into() }, "annotation.delete", Merge),
             (PdfChange::RestoreAnnotation { copy: Some("c1".into()), body: None }, "annotation.restore", Merge),
-            (PdfChange::SetFieldValue { name: "name".into(), value: "Ada".into(), expect: None }, "field.set_value", Merge),
+            (PdfChange::SetFieldValue { name: "name".into(), value: "Ada".into() }, "field.set_value", Merge),
             (PdfChange::RotatePage { page: 0, degrees: 90 }, "page.rotate", Structural),
             (PdfChange::DeletePage { page: 1 }, "page.delete", Structural),
             (PdfChange::InsertPage { at: 0, copy: pdf_copy() }, "page.insert", Structural),

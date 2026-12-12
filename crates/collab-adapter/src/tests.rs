@@ -12,8 +12,8 @@
 use std::sync::Arc;
 
 use craft_live::{
-    Body, DocumentId, ElementId, Frame, Join, JoinRequest, MockHub, ReplicaId, Role, Scope, Sequence, Session as LiveSession, SessionError, TextOp,
-    Texts,
+    Body, DocumentId, ElementId, Entry, Frame, Join, JoinRequest, MockHub, ReplicaId, Role, Scope, Sequence, Session as LiveSession, SessionError,
+    TextOp, Texts,
 };
 use pdfcraft_engine::{Markup, NoteIcon, ReviewState, Session};
 use pdfcraft_render::LinkTarget;
@@ -24,6 +24,7 @@ use crate::change::{Mark, PdfChange, StyleOverride};
 use crate::hub::{DocSchema, HubAdapter, PAGE_TREE_SCOPE, PdfSession};
 use crate::presence::{PAGE_KIND, PageSelection};
 use crate::schema::PdfSchema;
+use crate::text::TextTarget;
 
 /// A small PDF with `pages` pages, each showing `Page N`.
 fn fixture(pages: usize) -> Vec<u8> {
@@ -386,7 +387,7 @@ fn a_field_value_is_a_whole_string_merge() {
     let mut ada = open(1);
     let mut bo = open(1);
     // The fixture has no form; a session refuses a field the document does not have.
-    let set = PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned(), expect: None };
+    let set = PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned() };
     assert!(matches!(ada.submit(Access::Edit, set.clone()), Err(AdapterError::Conflict(_))));
     assert!(matches!(bo.apply(set), Err(AdapterError::Conflict(_))));
     assert_eq!(ada.view(), bo.view());
@@ -485,7 +486,7 @@ fn a_commenter_annotates_and_a_viewer_reads_only() {
     commenter.submit(Access::Comment, reply.clone()).expect("a commenter may reply");
     editor.apply(reply.clone()).expect("the accepted reply");
     viewer.apply(reply).expect("the accepted reply");
-    let body = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "look here".to_owned(), expect: None };
+    let body = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "look here".to_owned() };
     commenter.submit(Access::Comment, body.clone()).expect("a commenter may edit a comment body");
     editor.apply(body).expect("the accepted body");
     assert_eq!(editor.view().annotation("ada-1").and_then(|annotation| annotation.contents.clone()).as_deref(), Some("look here"));
@@ -496,7 +497,7 @@ fn a_commenter_annotates_and_a_viewer_reads_only() {
         PdfChange::RotatePage { page: 0, degrees: 90 },
         PdfChange::DeletePage { page: 1 },
         PdfChange::DuplicatePage { source: 0, at: None },
-        PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned(), expect: None },
+        PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned() },
     ] {
         let before = commenter.view();
         assert!(matches!(commenter.submit(Access::Comment, change), Err(AdapterError::Forbidden)));
@@ -550,67 +551,204 @@ fn a_large_document_edits_and_commits() {
 }
 
 #[test]
-fn a_field_value_is_a_whole_string_merge_with_a_compare_and_set() {
-    let mut ada = PdfAdapter::open("form.pdf", acroform("draft")).expect("the form opens");
-    let mut bo = PdfAdapter::open("form.pdf", acroform("draft")).expect("the form opens");
+fn a_field_value_is_a_resolved_whole_string_write() {
+    let mut ada = open(1);
+    let mut bo = open(1);
+    // The fixture has no form: the resolved write is refused by the document, on every replica,
+    // before anything changes. The user path to this write is `edit_text` on a live session.
+    let set = PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned() };
+    assert!(matches!(ada.apply(set.clone()), Err(AdapterError::Conflict(_))));
+    assert!(matches!(bo.apply(set), Err(AdapterError::Conflict(_))));
+    assert_eq!(ada.view(), bo.view());
+}
 
-    // The projection reads the field and its whole-string value.
-    for adapter in [&ada, &bo] {
-        let field = adapter.view().field("name").cloned().expect("the field is in the view");
-        assert_eq!(field.kind, "Text");
-        assert_eq!(field.value.as_deref(), Some("draft"));
+// ── increment 1.11: the two whole-string properties on `Texts` ───────────────
+
+/// A form replica whose `name` field starts at `draft`.
+fn form() -> PdfAdapter {
+    PdfAdapter::open("form.pdf", acroform("draft")).expect("the form opens")
+}
+
+fn field_text(replica: &PdfAdapter) -> String {
+    replica.view().field("name").and_then(|field| field.value.clone()).expect("the field is in the view")
+}
+
+fn apply_entries(session: &mut PdfSession<MockHub>, replica: &mut PdfAdapter, entries: &[Entry]) {
+    for entry in entries {
+        session.apply_entry(replica, entry).expect("the accepted text operation applies");
     }
-
-    // Ada's compare-and-set sees the value she expected and writes the whole string; the room's
-    // accepted change reaches Bo.
-    let set = PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned(), expect: Some("draft".to_owned()) };
-    ada.submit(Access::Edit, set.clone()).expect("the value is still what the change expects");
-    bo.apply(set).expect("the accepted value");
-    for adapter in [&ada, &bo] {
-        assert_eq!(adapter.view().field("name").and_then(|field| field.value.clone()).as_deref(), Some("Ada"));
-    }
-
-    // Bo built his change on "draft", which is gone: it is refused, never written over a value he
-    // did not see, and his replica is unchanged.
-    let before = bo.view();
-    let stale = PdfChange::SetFieldValue { name: "name".to_owned(), value: "Bo".to_owned(), expect: Some("draft".to_owned()) };
-    assert!(matches!(bo.submit(Access::Edit, stale), Err(AdapterError::Conflict(_))));
-    assert_eq!(bo.view(), before, "a refused field value leaves the replica as it was");
-
-    // Retrying against the head succeeds: the conflict is the stale expectation, not the value.
-    bo.submit(Access::Edit, PdfChange::SetFieldValue { name: "name".to_owned(), value: "Bo".to_owned(), expect: Some("Ada".to_owned()) })
-        .expect("the head is now what Bo expects");
-    assert_eq!(bo.view().field("name").and_then(|field| field.value.clone()).as_deref(), Some("Bo"));
 }
 
 #[test]
-fn two_clients_editing_one_comment_body_conflict_on_the_stale_expectation() {
-    let mut ada = open(1);
-    let mut bo = open(1);
+fn a_field_value_merges_through_texts_whatever_the_order() {
+    let hub = Arc::new(MockHub::new());
+    let mut ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let mut bo = live_session(&hub, Access::Edit, "bo", Join::New);
+    let mut ada_doc = form();
+    let mut bo_doc = form();
+    let field = TextTarget::Field("name".to_owned());
+
+    // The first edit seeds the text from the value the form already shows. A peer must see the
+    // seed operations before it can name a character of its own.
+    let seed = ada.edit_text(&field, "draft", "draft").expect("the seed");
+    apply_entries(&mut ada, &mut ada_doc, &seed.entries);
+    apply_entries(&mut bo, &mut bo_doc, &seed.entries);
+
+    // Both append a word to the same characters, each from its own view of them.
+    let ada_edit = ada.edit_text(&field, "draft", "draft copy").expect("Ada's edit");
+    let bo_edit = bo.edit_text(&field, "draft", "draft final").expect("Bo's edit");
+
+    // Each replica takes both edits, in opposite orders; the same operations read the same text.
+    apply_entries(&mut ada, &mut ada_doc, &ada_edit.entries);
+    apply_entries(&mut ada, &mut ada_doc, &bo_edit.entries);
+    apply_entries(&mut bo, &mut bo_doc, &bo_edit.entries);
+    apply_entries(&mut bo, &mut bo_doc, &ada_edit.entries);
+
+    let (ada_value, bo_value) = (field_text(&ada_doc), field_text(&bo_doc));
+    assert_eq!(ada_value, bo_value, "the replicas converge whatever order the entries arrive in");
+    assert!(ada_value.starts_with("draft"), "the base stays: {ada_value:?}");
+    assert!(ada_value.contains("copy") && ada_value.contains("final"), "both appended words survive: {ada_value:?}");
+}
+
+#[test]
+fn the_text_layout_reads_the_same_in_any_order_and_on_a_repeat() {
+    use crate::text;
+
+    let (seed, next) = text::seed("draft", ReplicaId(1), 0);
+    let base = text::layout(&seed);
+    let (ada, _) = text::diff(&base, "draft copy", ReplicaId(1), next);
+    let (bo, _) = text::diff(&base, "draft final", ReplicaId(2), 0);
+    let mut all: Vec<TextOp> = seed.clone();
+    all.extend(&ada);
+    all.extend(&bo);
+
+    let value = text::value(&all);
+    let mut reversed = all.clone();
+    reversed.reverse();
+    reversed.extend(all.clone());
+    assert_eq!(text::value(&reversed), value, "the same operations read the same in any order and on a repeat");
+    assert!(value.contains("copy") && value.contains("final"), "both edits survive: {value:?}");
+}
+
+#[test]
+fn two_clients_editing_one_comment_body_converge_through_texts() {
+    let hub = Arc::new(MockHub::new());
+    let mut ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let mut bo = live_session(&hub, Access::Edit, "bo", Join::New);
+    let mut ada_doc = open(1);
+    let mut bo_doc = open(1);
+    let body = TextTarget::Annotation("ada-1".to_owned());
+
+    // The comment itself is an ordinary merge-class change; its body is then a text.
     let add = note("ada-1", "draft", "ada");
-    ada.submit(Access::Edit, add.clone()).expect("the note");
-    bo.apply(add).expect("the accepted note");
+    let sequence = ada.submit(add.clone()).expect("the note is sequenced");
+    let add_entry = Entry { sequence, body: PdfSchema.body(&add).expect("the note body") };
+    apply_entries(&mut ada, &mut ada_doc, std::slice::from_ref(&add_entry));
+    apply_entries(&mut bo, &mut bo_doc, &[add_entry]);
 
-    // Both clients hold "draft"; the room orders Ada's whole-string change first and delivers it
-    // to Bo before Bo's own edit is considered.
-    let ada_edit = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "final".to_owned(), expect: Some("draft".to_owned()) };
-    ada.submit(Access::Edit, ada_edit.clone()).expect("Ada saw the text she expected");
-    bo.apply(ada_edit).expect("the room orders Ada's edit before Bo's");
-    assert_eq!(bo.view().annotation("ada-1").and_then(|annotation| annotation.contents.clone()).as_deref(), Some("final"));
+    let seed = ada.edit_text(&body, "draft", "draft").expect("the seed");
+    apply_entries(&mut ada, &mut ada_doc, &seed.entries);
+    apply_entries(&mut bo, &mut bo_doc, &seed.entries);
 
-    // Bo's pending edit was built on "draft", which the head no longer holds: the
-    // compare-and-set is refused, never overwriting a body he did not see.
-    let before = bo.view();
-    let bo_edit = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "mine".to_owned(), expect: Some("draft".to_owned()) };
-    assert!(matches!(bo.submit(Access::Edit, bo_edit), Err(AdapterError::Conflict(_))));
-    assert_eq!(bo.view(), before, "a refused comment body leaves the replica as it was");
+    // Ada adds a sentence; Bo edits the same body from the same characters.
+    let ada_edit = ada.edit_text(&body, "draft", "draft, reviewed").expect("Ada's edit");
+    let bo_edit = bo.edit_text(&body, "draft", "draft, seen").expect("Bo's edit");
+    apply_entries(&mut bo, &mut bo_doc, &ada_edit.entries);
+    apply_entries(&mut bo, &mut bo_doc, &bo_edit.entries);
+    apply_entries(&mut ada, &mut ada_doc, &bo_edit.entries);
+    apply_entries(&mut ada, &mut ada_doc, &ada_edit.entries);
 
-    // The retry against the head succeeds, and both replicas converge on the last accepted text.
-    let retry = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "mine".to_owned(), expect: Some("final".to_owned()) };
-    bo.submit(Access::Edit, retry.clone()).expect("the head is now what Bo expects");
-    ada.apply(retry).expect("the accepted retry");
-    assert_eq!(ada.view().annotation("ada-1").and_then(|annotation| annotation.contents.clone()).as_deref(), Some("mine"));
-    assert_eq!(ada.view(), bo.view());
+    let contents =
+        |replica: &PdfAdapter| replica.view().annotation("ada-1").and_then(|annotation| annotation.contents.clone()).expect("the comment stays");
+    assert_eq!(contents(&ada_doc), contents(&bo_doc), "the comment body converges");
+    let value = contents(&ada_doc);
+    assert!(value.contains("reviewed") && value.contains("seen"), "both sentences survive: {value:?}");
+}
+
+#[test]
+fn an_edit_undoes_through_its_inverse() {
+    let hub = Arc::new(MockHub::new());
+    let mut ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let mut ada_doc = form();
+    let field = TextTarget::Field("name".to_owned());
+
+    let seed = ada.edit_text(&field, "draft", "draft").expect("the seed");
+    apply_entries(&mut ada, &mut ada_doc, &seed.entries);
+    let edit = ada.edit_text(&field, "draft", "draft copy").expect("the edit");
+    apply_entries(&mut ada, &mut ada_doc, &edit.entries);
+    assert_eq!(field_text(&ada_doc), "draft copy");
+
+    // The undo is the edit's inverse submitted as an ordinary text operation, not a whole-string
+    // overwrite: only the characters this edit inserted are removed.
+    let undo = ada.undo_text(&field, &edit.inverse).expect("the inverse submits");
+    apply_entries(&mut ada, &mut ada_doc, &undo);
+    assert_eq!(field_text(&ada_doc), "draft", "the inverse puts the value back");
+}
+
+#[test]
+fn a_session_that_never_saw_the_text_refuses_to_edit_it() {
+    let hub = Arc::new(MockHub::new());
+    let mut ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let field = TextTarget::Field("name".to_owned());
+    ada.edit_text(&field, "draft", "draft copy").expect("the first session writes the text");
+
+    // A second session holds the same document but never received the operations, so it cannot
+    // name the characters it would delete; it is refused instead of seeding a duplicate.
+    let mut fresh = live_session(&hub, Access::Edit, "bo", Join::New);
+    assert!(matches!(fresh.edit_text(&field, "draft copy", "draft copy!"), Err(AdapterError::Invalid(_))));
+}
+
+#[test]
+fn roles_gate_the_text_path_before_a_character_moves() {
+    let hub = Arc::new(MockHub::new());
+    let mut ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let mut bo = live_session(&hub, Access::Comment, "bo", Join::New);
+    let mut cy = live_session(&hub, Access::View, "cy", Join::New);
+    let mut ada_doc = form();
+    let field = TextTarget::Field("name".to_owned());
+    let body = TextTarget::Annotation("ada-1".to_owned());
+
+    let seed = ada.edit_text(&field, "draft", "draft").expect("the seed");
+    apply_entries(&mut ada, &mut ada_doc, &seed.entries);
+
+    // A viewer is refused before the relay sequences anything, and the form does not move.
+    assert!(matches!(cy.edit_text(&field, "draft", "x"), Err(AdapterError::Forbidden)));
+    assert_eq!(field_text(&ada_doc), "draft");
+
+    // A commenter may edit a comment body but not a form value; the field is unchanged.
+    bo.edit_text(&body, "look", "look").expect("a commenter may write a comment body");
+    assert!(matches!(bo.edit_text(&field, "draft", "Bo"), Err(AdapterError::Forbidden)));
+    assert_eq!(field_text(&ada_doc), "draft");
+}
+
+#[test]
+fn a_whole_string_change_is_directed_to_the_text_path() {
+    let hub = Arc::new(MockHub::new());
+    let mut ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    for change in [
+        PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "x".to_owned() },
+        PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned() },
+    ] {
+        assert!(matches!(ada.submit(change), Err(AdapterError::Unsupported(_))), "the resolved write is not an operation");
+    }
+}
+
+#[test]
+fn a_late_joiner_replays_the_text_operations() {
+    let hub = Arc::new(MockHub::new());
+    let mut ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let mut ada_doc = form();
+    let field = TextTarget::Field("name".to_owned());
+    let seed = ada.edit_text(&field, "draft", "draft").expect("the seed");
+    apply_entries(&mut ada, &mut ada_doc, &seed.entries);
+    let edit = ada.edit_text(&field, "draft", "draft copy").expect("the edit");
+    apply_entries(&mut ada, &mut ada_doc, &edit.entries);
+
+    // The text operations are journaled like any lock-free body, so a late joiner replays them.
+    let mut late = live_session(&hub, Access::Edit, "cy", Join::New);
+    let mut late_doc = form();
+    assert_eq!(late.replay(&mut late_doc).expect("the tail replays"), seed.entries.len() + edit.entries.len());
+    assert_eq!(field_text(&late_doc), "draft copy", "the tail carries the operations, not only the resolved word");
 }
 
 #[test]
@@ -708,7 +846,7 @@ fn two_clients_converge_through_the_contract_session() {
     assert_eq!(author.sequence(), Sequence(2));
 
     // A late peer joins at the persistent counter and replays the tail it missed.
-    let late = live_session(&hub, Access::Edit, "bo", Join::New);
+    let mut late = live_session(&hub, Access::Edit, "bo", Join::New);
     assert_eq!(late.tail().len(), 2);
     let mut late_doc = open(1);
     assert_eq!(late.replay(&mut late_doc).expect("the tail replays"), 2);
@@ -749,10 +887,7 @@ fn roles_are_enforced_before_the_session_accepts_a_change() {
     let mut commenter = live_session(&hub, Access::Comment, "bo", Join::New);
     commenter.submit(note("bo-1", "agreed", "bo")).expect("a commenter may comment");
     assert!(matches!(commenter.submit(PdfChange::RotatePage { page: 0, degrees: 90 }), Err(AdapterError::Forbidden)));
-    assert!(matches!(
-        commenter.submit(PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned(), expect: None }),
-        Err(AdapterError::Forbidden)
-    ));
+    assert!(matches!(commenter.submit(PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned() }), Err(AdapterError::Forbidden)));
 }
 
 #[test]
@@ -837,7 +972,7 @@ fn a_page_selection_round_trips_through_its_payload() {
 fn a_comment_body_has_a_text_id_on_the_contract() {
     let hub = Arc::new(MockHub::new());
     let ada = live_session(&hub, Access::Edit, "ada", Join::New);
-    let change = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "hi".to_owned(), expect: None };
+    let change = PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "hi".to_owned() };
     let id = PdfSchema.text_id(&change).expect("a comment body is a text");
     assert_eq!(id.as_str(), "text:annotation:ada-1");
     ada.create_text(&change).expect("the text is created").expect("a comment body has a text id");
@@ -854,8 +989,8 @@ fn a_comment_body_has_a_text_id_on_the_contract() {
 fn every_change_round_trips_through_the_contract_body() {
     let changes = vec![
         note("ada-1", "hello", "ada"),
-        PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "hello".to_owned(), expect: None },
-        PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned(), expect: None },
+        PdfChange::SetAnnotationContents { name: "ada-1".to_owned(), text: "hello".to_owned() },
+        PdfChange::SetFieldValue { name: "name".to_owned(), value: "Ada".to_owned() },
         PdfChange::RotatePage { page: 0, degrees: 90 },
         PdfChange::InsertPage { at: 1, copy: b"%PDF-1.7\n".to_vec() },
         PdfChange::DeleteAnnotation { name: "ada-1".to_owned() },
