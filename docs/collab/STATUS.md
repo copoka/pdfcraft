@@ -6768,8 +6768,9 @@ relay-granted replica spaces, opaque frames, the document id as the room key), `
 revocation, revoking a key never ends an issued grant), `Conversations`, `Texts` with `RgaEngine`
 and the differential oracle, `MockHub`, and `NoLive` for clean absence.
 
-`storytold/craft-libs#8139` is `MERGEABLE` against `3e267d9d` with zero conflicts (`merge-tree`
-rc 0); `Cargo.lock` gains only the four-line workspace-member entry. No workflow file is touched
+`storytold/craft-libs#8139` is `MERGEABLE` against `3e267d9d` (the base at filing; `main` has
+since moved to `5b4824cb`, and `merge-tree` is clean against both) with zero conflicts;
+`Cargo.lock` gains only the four-line workspace-member entry. No workflow file is touched
 and #716/#2108/#345 are untouched. Local gate on stable 1.100.1: `fmt --check`,
 `clippy -p craft-live --all-targets --no-deps -D warnings`, `test --locked -p craft-live`
 (13 green), `metadata --locked`. Fork Actions still answer `422` (item
