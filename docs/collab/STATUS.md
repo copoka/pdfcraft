@@ -7038,3 +7038,33 @@ pdfcraft-ui-egui --test it` 1728 of 1728 (9 ignored, including the window's Undo
 Next: move the pin to `#8139`'s merge commit when it lands; then the rest of the
 projection (text box, fill and border style, template and replace-pages changes) and a
 room redo that inverts the undo.
+
+## Increment 1.17: text boxes, fill and border, templates, replace pages and Redo (2026-12-12)
+
+`PdfChange` now carries the rest of the window's comment and page surface. `Mark::TextBox` is a
+FreeText comment, bounded by `PdfSchema::check_font_size` (finite, `(0, 1000]` pt) in `Mark::check`;
+`StyleOverride` gains `fill`, `border_color` and `border_shape`, mapped both ways by `style_of`/
+`style_from` while every other style property is still refused.
+
+Three structural changes join the ordered `pdf.page-tree` class: `SpawnTemplate`,
+`SetTemplateHidden` and `ReplacePages` (`page.template.spawn`, `page.template.hidden`,
+`page.replace`). A template or source name is a `Document` `Name` bound (256 bytes); a replace body
+is a page copy (160 KiB, `%PDF-`), names one source per page and keeps a copy of each replaced page
+for the undo. `PdfChange::check` is now the one bounds gate for `PdfAdapter::apply`,
+`PdfSchema::body` and a replica's `submit`.
+
+Redo is the inverse of the undo, submitted as a new operation: `Replica::can_redo`/`redo`. A change
+step stores both directions; a text step stores the value and recomputes a fresh inverse after each
+redo (the undone operations' elements are tombstones, so the forward ones cannot be replayed). A
+peer's entry enters neither history; a new local edit clears Redo; `history_step` in ui-egui takes
+Redo from the attached replica.
+
+Tests: adapter 67/67 (text box with fill and border; template spawn/show/hide; multi-page replace
+with a copy per page; undo/redo with a peer write between them; text, multi-page, template and
+replace undo/redo); ui-egui it 1729/1729 (9 ignored). Gate on `agents` (`CRAFT_I18N_DIR`,
+`CRAFT_FONTS_DIR`): fmt and `metadata --locked` clean, clippy `-D warnings` for the adapter and
+ui-egui, `cargo xtask layers` 40 crates OK. `.github` and the `bd573ed6` pin are untouched;
+`origin/main` is 0 behind.
+
+Next: move the pin to `#8139`'s merge commit when it lands; then the remaining page-tree surface
+(move, reverse, insert-blank pages, page boxes) and a template's own page as a revision.

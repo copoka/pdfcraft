@@ -619,3 +619,26 @@ ignored, including the window's Undo taking back only its own edit), `cargo xtas
 Next: move the pin to `#8139`'s merge commit when it lands, then take the remaining
 projection (`text box`, fill and border style properties, template and replace-pages
 changes) and give the room a redo that is an inverse of the undo.
+
+## Increment 1.17: the rest of the projection, and Redo (2026-12-12)
+
+The projection covers the window's remaining comment shapes and page commands. `Mark::TextBox`
+(`rect`, `font_size`) crosses as a FreeText comment; `PdfSchema::check_font_size` and
+`Mark::check` bound it before a body is written or read. `StyleOverride` adds `fill`,
+`border_color` and `border_shape` (`BorderShape::parse` accepts `rectangle`, `oval` and `circle`),
+and `style_of`/`style_from` refuse every other style property rather than dropping it.
+
+`SpawnTemplate`, `SetTemplateHidden` and `ReplacePages` are structural changes under
+`pdf.page-tree`: the first inserts a copy of a named template page (the adapter checks the name
+against the document before the write and records where the page went for its undo), the second
+shows or hides a template's own page, and the third rewrites several pages from one source PDF,
+keeping a copy per replaced page for its undo. A template or source name is bounded as a
+`Document` name; a replace body is a bounded page copy with one source index per replaced page.
+`PdfChange::check` is the single bounds gate for `PdfAdapter::apply`, `PdfSchema::body` and the
+replica's `submit`.
+
+Redo is the inverse of the undo, submitted as a new operation: a change step stores both the
+change and its inverse, and `Replica::redo` resubmits the forward one; a text step stores the
+value and recomputes a fresh inverse after each redo, because the undo left the forward
+operations' elements as tombstones. Remote entries enter neither history; a new local edit drops
+the Redo stack. The UI takes Redo from the attached replica in the same place it takes Undo.
