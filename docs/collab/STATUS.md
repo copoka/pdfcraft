@@ -6754,3 +6754,28 @@ PR's session and presence surface replaces `PresenceView::set_peers`/`set_sync` 
 feed; increment 2 (`DocSchema`/`HubAdapter`) still waits for it. Fork Actions stay disabled:
 one dispatch attempt on 2026-12-12 answered `422 Actions has been disabled for this repository`
 (item `pdfcraft-fork-actions-disabled`).
+
+## The RFC-0020 contracts crate (2026-12-12T04:10Z)
+
+The contracts PR RFC-0020 asked for now exists, so increment 2 has a target to build against:
+`crates/live` (`craft-live`) on `feat/live-session-contracts` (`bd573ed6ab`, branch base the fork
+main `0a9d1f48` because a new-file branch is what the deploy key can push). Twelve files, 1492
+lines, no dependency. It carries `Session` (ordered submission, opaque scope locks with
+TTL/refresh, lock-free `crdt.*` passthrough, joins reconciled with the persistent counter,
+relay-granted replica spaces, opaque frames, the document id as the room key), `Presence`
+(latest-wins per peer and kind, allowed without edit permission, never persisted), `Invites`
+(atomic single winner, idempotent retry, preview does not consume, expiry distinct from
+revocation, revoking a key never ends an issued grant), `Conversations`, `Texts` with `RgaEngine`
+and the differential oracle, `MockHub`, and `NoLive` for clean absence.
+
+`storytold/craft-libs#8139` is `MERGEABLE` against `3e267d9d` with zero conflicts (`merge-tree`
+rc 0); `Cargo.lock` gains only the four-line workspace-member entry. No workflow file is touched
+and #716/#2108/#345 are untouched. Local gate on stable 1.100.1: `fmt --check`,
+`clippy -p craft-live --all-targets --no-deps -D warnings`, `test --locked -p craft-live`
+(13 green), `metadata --locked`. Fork Actions still answer `422` (item
+`pdfcraft-fork-actions-disabled`), so the gate is the local one.
+
+Next: increment 2 (`DocSchema`/`HubAdapter`) can now be written against the mock instead of a
+local seam; the live presence feed and the four other apps' adoption wave
+(`contracts-3235-adoption-wave-20261212`) follow the crate, not a backend. These are docs-only
+commits: the PDF tree's code is unchanged since the gated `6f12a9443`.

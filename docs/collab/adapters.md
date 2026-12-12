@@ -347,3 +347,13 @@ tests (single-threaded; the LibreOffice conversion case is the known host red) a
 `tests/it` tests pass. `cargo xtask ci` is 9 of 11 as on `origin/main`; its two reds are the host
 environment (workspace `clippy` on upstream `crates/render`, the LibreOffice `open_worker` case),
 not this change.
+
+## The contracts crate and what increment 2 builds against (2026-12-12)
+
+`storytold/craft-libs#8139` adds `craft-live` (`crates/live`): `Session`, `Presence`, `Invites`,
+`Conversations`, `Texts`/`TextEngine`, `MockHub` and `NoLive`, tested in process. The PDF adapter
+does not depend on it yet — the fork pin in `apps/pdfcraft-web/Cargo.toml` stays where it is —
+but increment 2 (`DocSchema`/`HubAdapter`) is now written against `craft_live::Session` and
+`craft_live::MockHub` rather than a local seam, and `PresenceView`'s live feed comes from the same
+traits. The six surfaces in this document map one to one: `DocSchema` is the model half,
+`HubAdapter` the session half, and the commit path stays app-side.
