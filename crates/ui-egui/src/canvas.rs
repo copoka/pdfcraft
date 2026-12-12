@@ -179,6 +179,10 @@ pub struct DocView {
     /// document saved as a file. It holds the link's `{version, etag}` and the publication queue:
     /// Save commits instead of writing, and a refusal keeps the room dirty.
     pub(crate) session_save: Option<pdfcraft_collab_adapter::SessionSave<Box<dyn pdfcraft_collab_adapter::Cabinet>>>,
+    /// The room's replica whose bytes a hosted Save publishes, when the document's edit path is
+    /// in the session: `PdfAdapter::save` is the base every participant applied, so the cabinet's
+    /// copy is the room's, not this window's build. `None` keeps the window's build (increment 1.13).
+    pub(crate) room_base: Option<Box<dyn pdfcraft_collab_adapter::RoomBase>>,
     /// The last `409` the cabinet answered the session's Save, as the interface shows it: the room
     /// has edits the cabinet's copy does not carry, until the operator resolves the copy.
     pub(crate) save_conflict: Option<String>,
@@ -617,6 +621,18 @@ impl DocView {
         self.session_save.as_ref()
     }
 
+    /// Attach the room's replica a hosted Save publishes: the document's edits joined the session,
+    /// so `PdfAdapter::save` (what every participant applied) is the base, not the window's build.
+    /// A document without it keeps the ordinary Save path, exactly as before.
+    pub fn attach_room_base(&mut self, base: Box<dyn pdfcraft_collab_adapter::RoomBase>) {
+        self.room_base = Some(base);
+    }
+
+    /// The room's replica a hosted Save publishes, when one is attached.
+    pub fn room_base(&self) -> Option<&dyn pdfcraft_collab_adapter::RoomBase> {
+        self.room_base.as_deref()
+    }
+
     /// The cabinet's last `409` for this session's Save: the room is dirty and the cabinet holds
     /// another copy. `None` when the last Save was accepted or nothing was refused.
     pub fn save_conflict(&self) -> Option<&str> {
@@ -673,6 +689,7 @@ impl DocView {
             presence: crate::presence::PresenceView::single(),
             room: None,
             session_save: None,
+            room_base: None,
             save_conflict: None,
             save_ticks: 0,
             momentary: Momentary::new(NavigationOptions::default()),

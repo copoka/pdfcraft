@@ -12171,3 +12171,66 @@ fn a_stale_etag_leaves_the_room_dirty_and_a_save_conflict() {
     assert!(cabinet.accepted().is_empty(), "nothing was published");
     assert_eq!(h.state().views[0].cabinet().map(|link| link.version()), Some(7), "a refused commit does not renumber the file");
 }
+
+// ── increment 1.14: Save publishes the room's replica, not the window's build ──
+
+/// The room's replica as Save commits it. A real session attaches `PdfAdapter` (its `base` is
+/// `PdfAdapter::save`); the test stands in with bytes the window's build never produced.
+struct ReplicaBase(Vec<u8>);
+
+impl pdfcraft_collab_adapter::RoomBase for ReplicaBase {
+    fn base(&self) -> Result<Vec<u8>, pdfcraft_collab_adapter::AdapterError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// A document whose edit path joined the session publishes the room's base: the cabinet receives
+/// the replica's bytes, not the window's build, and the commit marks the document saved.
+#[test]
+fn a_hosted_session_save_publishes_the_rooms_base() {
+    let room = fixture(3);
+    let room_base = ReplicaBase(room.clone());
+    let cabinet = SessionCabinet::default();
+    let attached = cabinet.clone();
+    let mut h = harness(2, move |app| {
+        app.views[0].attach_cabinet(Box::new(attached), "file-7");
+        app.views[0].attach_room_base(Box::new(room_base));
+    });
+    let ctx = h.ctx.clone();
+    let id = h.state().views[0].id;
+    h.state_mut().apply_edit(&ctx, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 });
+
+    assert!(h.state_mut().save_active(&ctx, pdfcraft_ui_egui::SaveTarget::InPlace), "the cabinet takes the room's base");
+    assert!(!h.state().session.get(id).expect("the document").dirty, "an accepted commit marks the document saved");
+    let accepted = cabinet.accepted();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].bytes, room, "the cabinet received the replica's bytes, not the window's build");
+    assert_eq!(accepted[0].callback()["sha256"], pdfcraft_collab_adapter::sha256(&room));
+    assert_eq!(h.state().views[0].cabinet().map(|link| link.version()), Some(1), "the link advanced");
+    assert!(h.state().views[0].save_conflict().is_none());
+    assert!(FILES.with(|files| files.requests().is_empty()), "a commit writes no file");
+}
+
+/// A stale base refused with the room's replica attached is still the cabinet's `409`: the room
+/// stays dirty and nothing is published.
+#[test]
+fn a_stale_room_base_leaves_the_room_dirty_and_a_save_conflict() {
+    let room_base = ReplicaBase(fixture(2));
+    let cabinet = SessionCabinet::holding("someone-elses-etag");
+    let attached = cabinet.clone();
+    let mut h = harness(2, move |app| {
+        app.views[0].attach_cabinet_from_copy(Box::new(attached), "file-7", 7, "the-room-etag");
+        app.views[0].attach_room_base(Box::new(room_base));
+    });
+    let ctx = h.ctx.clone();
+    let id = h.state().views[0].id;
+    h.state_mut().apply_edit(&ctx, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 });
+
+    assert!(!h.state_mut().save_active(&ctx, pdfcraft_ui_egui::SaveTarget::InPlace), "the cabinet refuses the room's base");
+    assert!(h.state().session.get(id).expect("the document").dirty, "a refused commit leaves the room dirty");
+    let conflict = h.state().views[0].save_conflict().expect("the 409 is shown").to_owned();
+    assert!(conflict.contains("409") && conflict.contains("someone-elses-etag"), "the conflict names both copies: {conflict}");
+    assert!(cabinet.accepted().is_empty(), "nothing was published");
+    assert_eq!(h.state().views[0].cabinet().map(|link| link.version()), Some(7), "a refused commit does not renumber the file");
+    assert!(FILES.with(|files| files.requests().is_empty()), "nothing is written beside the cabinet's copy");
+}

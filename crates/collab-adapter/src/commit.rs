@@ -20,7 +20,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::apply::AdapterError;
+use crate::apply::{AdapterError, PdfAdapter};
 
 /// The SHA-256 of the commit's bytes, lowercase hex: the callback's `sha256` and half the
 /// idempotency key.
@@ -188,6 +188,21 @@ pub enum SaveAnswer {
     Idle,
 }
 
+/// The room's replica as a commit writes it. `PdfAdapter::save` is already the base every
+/// participant applied, so a hosted Save publishes that instead of the window's own build once
+/// the app's edit path joins the session. A document with no joined replica attaches none and
+/// keeps the ordinary build (increment 1.13).
+pub trait RoomBase {
+    /// The room's bytes: what the cabinet's next version holds.
+    fn base(&self) -> Result<Vec<u8>, AdapterError>;
+}
+
+impl RoomBase for PdfAdapter {
+    fn base(&self) -> Result<Vec<u8>, AdapterError> {
+        self.save()
+    }
+}
+
 /// A hosted session's Save: the link, the base the cabinet has not taken yet, and the last `409`.
 ///
 /// This is the caller's half of §5 as the app uses it. It is `&mut`, so one caller publishes a
@@ -259,6 +274,16 @@ impl<C: Cabinet> SessionSave<C> {
     /// Publish what a failed Save left queued, without a new base. `Idle` when nothing waited.
     pub fn retry(&mut self) -> SaveAnswer {
         self.flush()
+    }
+
+    /// Publish the room's replica rather than the window's build: `room.base()` is
+    /// `PdfAdapter::save`, the bytes every participant applied. A replica that cannot write its
+    /// bytes is a `Refused` answer, never a silent fallback to the window's copy.
+    pub fn save_room(&mut self, room: &dyn RoomBase) -> SaveAnswer {
+        match room.base() {
+            Ok(bytes) => self.save(bytes),
+            Err(error) => SaveAnswer::Refused(error),
+        }
     }
 
     fn flush(&mut self) -> SaveAnswer {

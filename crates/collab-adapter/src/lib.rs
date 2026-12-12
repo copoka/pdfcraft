@@ -52,7 +52,7 @@ pub mod view;
 
 pub use apply::{Access, AdapterError, Applied, PdfAdapter};
 pub use change::{ChangeClass, Mark, PdfChange, StyleOverride};
-pub use commit::{Cabinet, CabinetError, CabinetLink, CommitRequest, Committed, SaveAnswer, SessionSave, sha256};
+pub use commit::{Cabinet, CabinetError, CabinetLink, CommitRequest, Committed, RoomBase, SaveAnswer, SessionSave, sha256};
 pub use hub::{DocSchema, HubAdapter, MERGE_KIND, PAGE_TREE_SCOPE, PdfSession, TextEdit};
 pub use presence::{PAGE_KIND, PageSelection, Room, RoomPeer};
 pub use schema::{Bound, Kind, PdfSchema, Property, Unit};

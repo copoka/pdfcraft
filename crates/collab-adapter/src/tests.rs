@@ -1316,3 +1316,53 @@ fn a_retry_with_nothing_queued_is_idle() {
     let _ = save.save(b"one".to_vec());
     assert!(matches!(save.retry(), SaveAnswer::Idle), "an accepted base is not published twice");
 }
+
+// ── increment 1.14: Save publishes the room's replica ───────────────────────
+
+#[test]
+fn the_sessions_base_is_the_room_replica_after_a_remote_edit() {
+    let hub = Arc::new(MockHub::new());
+    // Bo's comment is in the room before Ada joins, so the relay hands her the tail she missed.
+    let mut bo = live_session(&hub, Access::Edit, "bo", Join::New);
+    bo.submit(note("bo-1", "from the room", "bo")).expect("the relay accepts the comment");
+
+    let mut ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let mut replica = open(1);
+    ada.replay(&mut replica).expect("the replica applies the room's tail");
+    assert_eq!(names(&replica), vec!["bo-1"], "the replica carries the remote edit");
+
+    // Save publishes the replica, not a build of the window: the base is exactly `PdfAdapter::save`,
+    // so the cabinet receives the remote comment the window never made.
+    let room_base = replica.save().expect("the room's base saves");
+    let cabinet = FakeCabinet::default();
+    let mut save = SessionSave::new(cabinet.clone(), "file-1");
+    let SaveAnswer::Committed(committed) = save.save_room(&replica) else {
+        panic!("the cabinet takes the room's base");
+    };
+    assert_eq!(committed.etag, sha256(&room_base), "the etag is the replica's bytes");
+    assert_eq!(cabinet.accepted()[0].bytes, room_base, "the cabinet received the room's own bytes");
+
+    let reopened = PdfAdapter::open("cabinet.pdf", room_base).expect("the cabinet's copy reads");
+    assert!(reopened.view().annotation("bo-1").is_some(), "the remote edit survives the commit");
+    assert_eq!(ada.sequence(), bo.sequence(), "the commit published no new change");
+}
+
+#[test]
+fn a_stale_room_base_is_the_sessions_409() {
+    let mut replica = open(1);
+    replica.apply(note("ada-1", "local", "ada")).expect("the local edit");
+
+    // The cabinet holds a copy whose etag this link does not name: the room's base is refused.
+    let cabinet = FakeCabinet::holding("someone-elses-etag");
+    let mut save = SessionSave::from_copy(cabinet.clone(), "file-1", 7, "the-room-etag");
+    let refused = match save.save_room(&replica) {
+        SaveAnswer::Refused(error) => error,
+        other => panic!("the cabinet refuses the room's base: {other:?}"),
+    };
+    assert!(matches!(&refused, AdapterError::Conflict(_)), "a stale base is the cabinet's 409: {refused}");
+    assert_eq!(save.version(), 7, "a refused commit does not renumber the room");
+    assert_eq!(save.expected(), Some("the-room-etag"), "the link keeps the etag it had");
+    assert!(!save.pending(), "the same expectedVersion cannot succeed until the copy is resolved");
+    assert_eq!(save.conflict().map(str::to_owned), Some(refused.to_string()), "the conflict is shown");
+    assert!(cabinet.accepted().is_empty(), "nothing was published");
+}

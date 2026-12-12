@@ -300,9 +300,37 @@ impl PdfCraftApp {
         after: impl FnOnce(&mut Self, &egui::Context) + 'static,
         failed: impl FnOnce(&mut Self, &egui::Context) + 'static,
     ) -> bool {
-        let Some((name, bytes)) = self.document_bytes(ctx, id, SaveTarget::InPlace, None) else {
-            failed(self, ctx);
-            return false;
+        // The base is the room's replica when the app's edit path joined the session: it carries
+        // the edits of every participant, which this window's build does not. A document without
+        // one keeps the window's build, exactly as increment 1.13 left it.
+        let room = match self.views.get(index).and_then(|view| view.room_base.as_ref()) {
+            Some(base) => match base.base() {
+                Ok(bytes) => Some(Arc::new(bytes)),
+                Err(error) => {
+                    // A replica that cannot write its bytes is a refusal: the cabinet's copy must
+                    // be the room's, so Save never falls back to the window's build.
+                    self.notify_error(error);
+                    failed(self, ctx);
+                    return false;
+                }
+            },
+            None => None,
+        };
+        let (name, bytes) = match room {
+            Some(bytes) => {
+                let Some(name) = self.session.get(id).map(|document| document.name.clone()) else {
+                    failed(self, ctx);
+                    return false;
+                };
+                (name, bytes)
+            }
+            None => {
+                let Some((name, bytes)) = self.document_bytes(ctx, id, SaveTarget::InPlace, None) else {
+                    failed(self, ctx);
+                    return false;
+                };
+                (name, bytes)
+            }
         };
         let answer = {
             let Some(save) = self.views.get_mut(index).and_then(|view| view.session_save.as_mut()) else {
