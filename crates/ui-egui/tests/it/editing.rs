@@ -12084,3 +12084,90 @@ fn a_modified_click_away_from_a_cropped_picture_applies_its_crop() {
         assert!(keep.iter().zip(visible).all(|(a, b)| (a - b).abs() < 0.5), "{mods:?}: the crop is applied: {visible:?}");
     }
 }
+
+// ── increment 1.13: a hosted session's Save is the cabinet's commit ─────────
+
+/// A cabinet that answers like the contract: an accepted commit becomes the copy it holds, and a
+/// commit that names another etag is stale.
+#[derive(Clone, Default)]
+struct SessionCabinet {
+    held: std::sync::Arc<std::sync::Mutex<Option<pdfcraft_collab_adapter::Committed>>>,
+    received: std::sync::Arc<std::sync::Mutex<Vec<pdfcraft_collab_adapter::CommitRequest>>>,
+}
+
+impl SessionCabinet {
+    fn holding(etag: &str) -> Self {
+        let cabinet = Self::default();
+        *cabinet.held.lock().expect("the fake cabinet's lock") = Some(pdfcraft_collab_adapter::Committed { version: 4, etag: etag.to_owned() });
+        cabinet
+    }
+
+    fn accepted(&self) -> Vec<pdfcraft_collab_adapter::CommitRequest> {
+        self.received.lock().expect("the fake cabinet's lock").clone()
+    }
+}
+
+impl pdfcraft_collab_adapter::Cabinet for SessionCabinet {
+    fn commit(
+        &mut self,
+        request: &pdfcraft_collab_adapter::CommitRequest,
+    ) -> Result<pdfcraft_collab_adapter::Committed, pdfcraft_collab_adapter::CabinetError> {
+        let mut held = self.held.lock().expect("the fake cabinet's lock");
+        let actual = held.as_ref().map(|committed| committed.etag.clone());
+        if actual.as_deref() != request.expected.as_deref() {
+            return Err(pdfcraft_collab_adapter::CabinetError::Stale { expected: request.expected.clone(), actual: actual.unwrap_or_default() });
+        }
+        self.received.lock().expect("the fake cabinet's lock").push(request.clone());
+        let committed = pdfcraft_collab_adapter::Committed { version: request.version, etag: pdfcraft_collab_adapter::sha256(&request.bytes) };
+        *held = Some(committed.clone());
+        Ok(committed)
+    }
+}
+
+/// Save in a hosted session publishes the document's bytes as the cabinet's next version: what
+/// reaches the cabinet is the contract's callback, no file and no picker are involved, and an
+/// accepted commit marks the document saved.
+#[test]
+fn a_hosted_session_save_commits_to_the_cabinet() {
+    let cabinet = SessionCabinet::default();
+    let attached = cabinet.clone();
+    let mut h = harness(2, move |app| app.views[0].attach_cabinet(Box::new(attached), "file-7"));
+    let ctx = h.ctx.clone();
+    let id = h.state().views[0].id;
+    h.state_mut().apply_edit(&ctx, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 });
+    assert!(h.state().session.get(id).expect("the document").dirty);
+
+    assert!(h.state_mut().save_active(&ctx, pdfcraft_ui_egui::SaveTarget::InPlace), "the cabinet takes the base");
+    assert!(!h.state().session.get(id).expect("the document").dirty, "an accepted commit marks the document saved");
+    assert!(FILES.with(|files| files.requests().is_empty()), "a commit writes no file and opens no picker");
+    let accepted = cabinet.accepted();
+    assert_eq!(accepted.len(), 1);
+    let body = accepted[0].callback();
+    assert_eq!(body["fileId"], "file-7");
+    assert_eq!(body["version"], 1, "the room's first version");
+    assert!(body.get("expectedVersion").is_none(), "the first commit names no predecessor");
+    assert_eq!(body["sha256"], pdfcraft_collab_adapter::sha256(&accepted[0].bytes));
+    assert!(accepted[0].bytes.starts_with(b"%PDF"), "the cabinet receives the document's bytes");
+    assert_eq!(h.state().views[0].cabinet().map(|link| link.version()), Some(1), "the link advanced");
+    assert_eq!(h.state().views[0].save_conflict(), None);
+}
+
+/// A stale etag is the cabinet's `409`: the room stays dirty, the Save conflict is recorded, and
+/// the link does not renumber the file. Nothing is written beside the cabinet's copy.
+#[test]
+fn a_stale_etag_leaves_the_room_dirty_and_a_save_conflict() {
+    let cabinet = SessionCabinet::holding("someone-elses-etag");
+    let attached = cabinet.clone();
+    let mut h = harness(1, move |app| app.views[0].attach_cabinet_from_copy(Box::new(attached), "file-7", 7, "the-room-etag"));
+    let ctx = h.ctx.clone();
+    let id = h.state().views[0].id;
+    h.state_mut().apply_edit(&ctx, pdfcraft_engine::Edit::RotatePages { pages: vec![0], degrees: 90 });
+
+    assert!(!h.state_mut().save_active(&ctx, pdfcraft_ui_egui::SaveTarget::InPlace), "the cabinet refuses the commit");
+    assert!(h.state().session.get(id).expect("the document").dirty, "a refused commit leaves the room dirty");
+    let conflict = h.state().views[0].save_conflict().expect("the 409 is shown").to_owned();
+    assert!(conflict.contains("409") && conflict.contains("someone-elses-etag"), "the conflict names both copies: {conflict}");
+    assert!(FILES.with(|files| files.requests().is_empty()), "nothing is written beside the cabinet's copy");
+    assert!(cabinet.accepted().is_empty(), "nothing was published");
+    assert_eq!(h.state().views[0].cabinet().map(|link| link.version()), Some(7), "a refused commit does not renumber the file");
+}

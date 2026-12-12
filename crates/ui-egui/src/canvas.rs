@@ -175,6 +175,16 @@ pub struct DocView {
     /// The live room's driver, when this document is shared; `None` for a single-user document.
     /// It publishes this view's page and reads the room on its cadence, feeding `presence`.
     pub(crate) room: Option<pdfcraft_collab_adapter::RoomPump>,
+    /// The cabinet this document's Save publishes to, when it is a hosted session; `None` for a
+    /// document saved as a file. It holds the link's `{version, etag}` and the publication queue:
+    /// Save commits instead of writing, and a refusal keeps the room dirty.
+    pub(crate) session_save: Option<pdfcraft_collab_adapter::SessionSave<Box<dyn pdfcraft_collab_adapter::Cabinet>>>,
+    /// The last `409` the cabinet answered the session's Save, as the interface shows it: the room
+    /// has edits the cabinet's copy does not carry, until the operator resolves the copy.
+    pub(crate) save_conflict: Option<String>,
+    /// Ticks since the publication queue was last retried: a cabinet that is down is probed on a
+    /// cadence, not once per presence read.
+    pub(crate) save_ticks: u8,
     /// The momentary tools (Space for the Hand, with Cmd or Alt the Zoom), held across passes by the tool host.
     pub(crate) momentary: Momentary,
     /// The navigation options `momentary` was made with: its Hand and Zoom tools keep them, so a change of the user's
@@ -578,6 +588,41 @@ impl DocView {
         self.room = Some(pump);
     }
 
+    /// Attach the cabinet a hosted session's Save publishes to: File › Save commits the document's
+    /// bytes as the cabinet's next version instead of writing a file, and a refused commit leaves
+    /// the room dirty (see [`Self::save_conflict`]). A document without this keeps the ordinary
+    /// file save, exactly as before.
+    pub fn attach_cabinet(&mut self, cabinet: Box<dyn pdfcraft_collab_adapter::Cabinet>, file: impl Into<String>) {
+        self.session_save = Some(pdfcraft_collab_adapter::SessionSave::new(cabinet, file));
+        self.save_conflict = None;
+    }
+
+    /// [`Self::attach_cabinet`] for a session rejoining a copy the cabinet already holds: a restart
+    /// that read `CABINET` knows the version and etag the next commit replaces, so the cabinet is
+    /// never started over on top of a copy it has.
+    pub fn attach_cabinet_from_copy(
+        &mut self,
+        cabinet: Box<dyn pdfcraft_collab_adapter::Cabinet>,
+        file: impl Into<String>,
+        version: u64,
+        etag: impl Into<String>,
+    ) {
+        self.session_save = Some(pdfcraft_collab_adapter::SessionSave::from_copy(cabinet, file, version, etag));
+        self.save_conflict = None;
+    }
+
+    /// The session's link to the cabinet, when one is attached: the version and etag the cabinet
+    /// holds (the embedding page reports those, and a restart seeds its link from them).
+    pub fn cabinet(&self) -> Option<&pdfcraft_collab_adapter::SessionSave<Box<dyn pdfcraft_collab_adapter::Cabinet>>> {
+        self.session_save.as_ref()
+    }
+
+    /// The cabinet's last `409` for this session's Save: the room is dirty and the cabinet holds
+    /// another copy. `None` when the last Save was accepted or nothing was refused.
+    pub fn save_conflict(&self) -> Option<&str> {
+        self.save_conflict.as_deref()
+    }
+
     /// The fit the view keeps as it resizes.
     pub fn fit(&self) -> Fit {
         self.view.fit
@@ -627,6 +672,9 @@ impl DocView {
             session: PageSession::new(info, highlight_fields),
             presence: crate::presence::PresenceView::single(),
             room: None,
+            session_save: None,
+            save_conflict: None,
+            save_ticks: 0,
             momentary: Momentary::new(NavigationOptions::default()),
             momentary_options: NavigationOptions::default(),
             revisions: PageRevisions::default(),

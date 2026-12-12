@@ -23,7 +23,7 @@ use pdfcraft_testkit::Pdf;
 
 use crate::apply::{Access, AdapterError, PdfAdapter};
 use crate::change::{Mark, PdfChange, StyleOverride};
-use crate::commit::{Cabinet, CabinetError, CabinetLink, CommitRequest, Committed, sha256};
+use crate::commit::{Cabinet, CabinetError, CabinetLink, CommitRequest, Committed, SaveAnswer, SessionSave, sha256};
 use crate::hub::{DocSchema, HubAdapter, PAGE_TREE_SCOPE, PdfSession};
 use crate::presence::{PAGE_KIND, PageSelection};
 use crate::schema::PdfSchema;
@@ -1014,29 +1014,57 @@ fn every_change_round_trips_through_the_contract_body() {
 // ── increment 1.12: the cabinet's commit and the role rule ──────────────────
 
 /// A cabinet that answers like the contract: an accepted commit becomes the copy it holds, and a
-/// commit that names another etag is stale.
-#[derive(Default)]
+/// commit that names another etag is stale. The recorded requests are shared with the test, and
+/// `down` answers `Unavailable` that many times first (the network, not a stale etag).
+#[derive(Clone, Default)]
 struct FakeCabinet {
-    held: Option<Committed>,
-    received: Vec<CommitRequest>,
+    held: Arc<std::sync::Mutex<Option<Committed>>>,
+    received: Arc<std::sync::Mutex<Vec<CommitRequest>>>,
+    attempts: Arc<std::sync::Mutex<Vec<CommitRequest>>>,
+    down: Arc<std::sync::Mutex<u32>>,
 }
 
 impl FakeCabinet {
     /// A cabinet that already holds another copy under `etag`.
     fn holding(etag: &str) -> Self {
-        Self { held: Some(Committed { version: 4, etag: etag.to_owned() }), received: Vec::new() }
+        let cabinet = Self::default();
+        *cabinet.held.lock().expect("the fake cabinet's lock") = Some(Committed { version: 4, etag: etag.to_owned() });
+        cabinet
+    }
+
+    /// A cabinet the network cannot reach for the next `n` commits.
+    fn down_for(n: u32) -> Self {
+        let cabinet = Self::default();
+        *cabinet.down.lock().expect("the fake cabinet's lock") = n;
+        cabinet
+    }
+
+    fn accepted(&self) -> Vec<CommitRequest> {
+        self.received.lock().expect("the fake cabinet's lock").clone()
+    }
+
+    fn attempted(&self) -> Vec<CommitRequest> {
+        self.attempts.lock().expect("the fake cabinet's lock").clone()
     }
 }
 
 impl Cabinet for FakeCabinet {
     fn commit(&mut self, request: &CommitRequest) -> Result<Committed, CabinetError> {
-        let actual = self.held.as_ref().map(|committed| committed.etag.clone());
+        let mut down = self.down.lock().expect("the fake cabinet's lock");
+        self.attempts.lock().expect("the fake cabinet's lock").push(request.clone());
+        if *down > 0 {
+            *down -= 1;
+            return Err(CabinetError::Unavailable("the network is down".to_owned()));
+        }
+        drop(down);
+        let mut held = self.held.lock().expect("the fake cabinet's lock");
+        let actual = held.as_ref().map(|committed| committed.etag.clone());
         if actual.as_deref() != request.expected.as_deref() {
             return Err(CabinetError::Stale { expected: request.expected.clone(), actual: actual.unwrap_or_default() });
         }
-        self.received.push(request.clone());
+        self.received.lock().expect("the fake cabinet's lock").push(request.clone());
         let committed = Committed { version: request.version, etag: sha256(&request.bytes) };
-        self.held = Some(committed.clone());
+        *held = Some(committed.clone());
         Ok(committed)
     }
 }
@@ -1152,4 +1180,139 @@ fn a_refused_structural_change_never_reaches_the_relay() {
     commenter.submit(note("bo-1", "agreed", "bo")).expect("a commenter may comment");
     assert!(matches!(commenter.submit(PdfChange::RotatePage { page: 0, degrees: 90 }), Err(AdapterError::Forbidden)));
     assert_eq!(commenter.sequence(), Sequence(1), "the refused page change was never sequenced");
+}
+
+// ── increment 1.13: the app's Save is the cabinet's commit ──────────────────
+
+#[test]
+fn the_sessions_save_publishes_the_callback_and_advances_the_link() {
+    let cabinet = FakeCabinet::default();
+    let mut save = SessionSave::new(cabinet.clone(), "file-1");
+    assert_eq!((save.version(), save.expected(), save.pending(), save.conflict()), (0, None, false, None));
+
+    let base = b"%PDF-1.7 the room's base".to_vec();
+    let first = match save.save(base.clone()) {
+        SaveAnswer::Committed(committed) => committed,
+        other => panic!("the cabinet takes the first base: {other:?}"),
+    };
+    assert_eq!(first.version, 1);
+    assert_eq!(first.etag, sha256(&base));
+    assert_eq!(save.version(), 1);
+    assert_eq!(save.expected(), Some(first.etag.as_str()));
+
+    // What the cabinet received is the contract's callback: the room's bytes and no predecessor.
+    let accepted = cabinet.accepted();
+    assert_eq!(accepted.len(), 1);
+    let body = accepted[0].callback();
+    assert_eq!(body["fileId"], "file-1");
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["sha256"], sha256(&base));
+    let encoded = body["bytes"].as_str().expect("the bytes travel as base64");
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(encoded).expect("the bytes decode"), base);
+    assert!(body.get("expectedVersion").is_none(), "the first commit names no predecessor");
+
+    // The next Save replaces the copy the first one made: the callback names its etag and version.
+    let second = match save.save(b"%PDF-1.7 second".to_vec()) {
+        SaveAnswer::Committed(committed) => committed,
+        other => panic!("the cabinet takes the second base: {other:?}"),
+    };
+    assert_eq!(second.version, 2);
+    let accepted = cabinet.accepted();
+    assert_eq!(accepted[1].callback()["expectedVersion"], first.etag.as_str());
+    assert_eq!(accepted[1].callback()["version"], 2);
+    assert!(!save.pending(), "an accepted base leaves nothing queued");
+}
+
+#[test]
+fn the_sessions_save_publishes_the_rooms_base_and_the_cabinet_serves_it_back() {
+    let hub = Arc::new(MockHub::new());
+    let mut ada = live_session(&hub, Access::Edit, "ada", Join::New);
+    let mut replica = open(1);
+    let comment = note("ada-1", "hello", "ada");
+    ada.submit(comment.clone()).expect("the session accepts the comment");
+    replica.apply(comment).expect("the author applies it");
+    let base = replica.save().expect("the room's base saves");
+
+    let cabinet = FakeCabinet::default();
+    let mut save = SessionSave::new(cabinet.clone(), "file-1");
+    let SaveAnswer::Committed(committed) = save.save(base.clone()) else {
+        panic!("the cabinet takes the room's base");
+    };
+    assert_eq!(committed.etag, sha256(&base));
+    assert_eq!(cabinet.accepted()[0].bytes, base, "the cabinet received the room's own bytes");
+
+    let reopened = PdfAdapter::open("cabinet.pdf", base).expect("the cabinet's copy reads");
+    assert!(reopened.view().annotation("ada-1").is_some(), "the comment survives the commit");
+}
+
+#[test]
+fn a_stale_etag_is_the_sessions_409_and_the_room_stays_dirty() {
+    let cabinet = FakeCabinet::holding("someone-elses-etag");
+    let mut save = SessionSave::from_copy(cabinet.clone(), "file-1", 7, "the-room-etag");
+    assert_eq!(save.expected(), Some("the-room-etag"));
+
+    let refused = match save.save(b"%PDF-1.7 local".to_vec()) {
+        SaveAnswer::Refused(error) => error,
+        other => panic!("the cabinet refuses the commit: {other:?}"),
+    };
+    assert!(matches!(&refused, AdapterError::Conflict(_)), "a stale etag is the cabinet's 409: {refused}");
+    assert!(refused.to_string().contains("409") && refused.to_string().contains("someone-elses-etag"));
+    assert_eq!(save.version(), 7, "a refused commit does not renumber the room");
+    assert_eq!(save.expected(), Some("the-room-etag"), "the link keeps the etag it had");
+    assert!(!save.pending(), "the same expectedVersion cannot succeed until the copy is resolved");
+    assert!(save.last().is_none(), "nothing was accepted");
+    assert_eq!(save.conflict().map(str::to_owned), Some(refused.to_string()), "the conflict is shown");
+    assert!(cabinet.accepted().is_empty(), "nothing was published");
+}
+
+#[test]
+fn a_retry_replays_the_same_base_and_the_newest_one_waits_behind_it() {
+    // The network is down for both Saves: each base is refused, and the newest queues behind the
+    // first so a retry never reorders versions.
+    let cabinet = FakeCabinet::down_for(2);
+    let mut save = SessionSave::new(cabinet.clone(), "file-1");
+    let SaveAnswer::Refused(first) = save.save(b"%PDF-1.7 one".to_vec()) else { panic!("the cabinet is down") };
+    assert!(matches!(&first, AdapterError::Live(_)), "an unreachable cabinet is retryable: {first}");
+    assert!(save.pending());
+    assert_eq!(save.conflict(), None, "a network failure is not the 409");
+    let SaveAnswer::Refused(second) = save.save(b"%PDF-1.7 two".to_vec()) else { panic!("the cabinet is still down") };
+    assert!(matches!(&second, AdapterError::Live(_)));
+    assert!(save.pending());
+
+    // The cabinet is back: the unanswered base is published first, the newest behind it.
+    let SaveAnswer::Committed(last) = save.retry() else { panic!("the cabinet takes the queue") };
+    assert_eq!(last.version, 2, "both bases became versions");
+    assert_eq!(last.etag, sha256(b"%PDF-1.7 two"), "the cabinet ends on the newest base");
+    assert!(!save.pending());
+    let accepted = cabinet.accepted();
+    assert_eq!(accepted.len(), 2);
+    assert_eq!(accepted[0].bytes, b"%PDF-1.7 one");
+    assert_eq!(accepted[1].bytes, b"%PDF-1.7 two");
+    // The retry sent the first base's bytes unchanged: the same idempotency key as the lost attempt.
+    let attempts = cabinet.attempted();
+    assert_eq!(attempts[0].idempotency_key(), attempts[2].idempotency_key());
+}
+
+#[test]
+fn a_restart_from_the_cabinet_names_the_copy_it_replaces() {
+    // A restart that read `CABINET` knows the cabinet's version and etag: the next commit replaces
+    // that copy rather than starting the file over.
+    let cabinet = FakeCabinet::holding("etag-7");
+    let mut save = SessionSave::from_copy(cabinet.clone(), "file-1", 7, "etag-7");
+    let SaveAnswer::Committed(committed) = save.save(b"%PDF-1.7 resumed".to_vec()) else {
+        panic!("the cabinet takes the resumed base");
+    };
+    assert_eq!(committed.version, 8);
+    assert_eq!(save.version(), 8);
+    let body = cabinet.accepted()[0].callback();
+    assert_eq!(body["expectedVersion"], "etag-7");
+    assert_eq!(body["version"], 8);
+}
+
+#[test]
+fn a_retry_with_nothing_queued_is_idle() {
+    let mut save = SessionSave::new(FakeCabinet::default(), "file-1");
+    assert!(matches!(save.retry(), SaveAnswer::Idle));
+    let _ = save.save(b"one".to_vec());
+    assert!(matches!(save.retry(), SaveAnswer::Idle), "an accepted base is not published twice");
 }

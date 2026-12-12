@@ -9,8 +9,12 @@
 //! This module is the app-side half: [`CommitRequest`] builds the callback body, [`Cabinet`] is the
 //! transport the app plugs in (plain `http://` today, `craft-cloud` later), and [`CabinetLink`]
 //! holds the etag the cabinet has for one file and advances it only when the cabinet accepts a
-//! commit. A refused commit leaves the link untouched, which is the room's "stays dirty" and the
-//! interface's save answer. The short commit lock and the publication queue are the caller's.
+//! commit. [`SessionSave`] is how the app's Save calls the link: the caller owns it mutably (the
+//! short commit lock) and it keeps a retryable failure queued (the publication queue). A refused
+//! commit leaves the link untouched, which is the room's "stays dirty" and the interface's save
+//! answer.
+
+use std::collections::VecDeque;
 
 use base64::Engine as _;
 use serde_json::{Map, Value};
@@ -106,6 +110,14 @@ pub trait Cabinet {
     fn commit(&mut self, request: &CommitRequest) -> Result<Committed, CabinetError>;
 }
 
+/// A boxed cabinet is a cabinet, so an app that picks its transport at run time (a test's double,
+/// the browser's host bridge, `craft-cloud` later) hands the link one value.
+impl Cabinet for Box<dyn Cabinet> {
+    fn commit(&mut self, request: &CommitRequest) -> Result<Committed, CabinetError> {
+        (**self).commit(request)
+    }
+}
+
 /// The app's link to the cabinet for one file: the version and etag the cabinet has, and the last
 /// commit it accepted. Only an accepted commit advances either, so a refused one is exactly the
 /// room staying dirty.
@@ -160,5 +172,116 @@ impl<C: Cabinet> CabinetLink<C> {
         self.expected = Some(committed.etag.clone());
         self.last = Some(committed.clone());
         Ok(committed)
+    }
+}
+
+/// What one Save got from the cabinet.
+#[derive(Debug)]
+pub enum SaveAnswer {
+    /// The cabinet took the base: the link advanced and the room is clean at this version.
+    Committed(Committed),
+    /// The cabinet refused the base, so the room stays dirty. A stale etag is
+    /// [`AdapterError::Conflict`] (the `409`, the save conflict the interface shows); an
+    /// unreachable cabinet is [`AdapterError::Live`] and the base stays queued for a retry.
+    Refused(AdapterError),
+    /// Nothing was waiting to be published.
+    Idle,
+}
+
+/// A hosted session's Save: the link, the base the cabinet has not taken yet, and the last `409`.
+///
+/// This is the caller's half of §5 as the app uses it. It is `&mut`, so one caller publishes a
+/// file's base at a time (the short commit lock); a retryable failure keeps its base in a
+/// [`VecDeque`] (the publication queue), which [`retry`](Self::retry) drains — the same bytes, so
+/// the cabinet sees one version when an answer was lost. A later Save while one is unanswered is
+/// queued behind it, and a `409` empties the queue: retrying the same `expectedVersion` cannot
+/// succeed until the operator resolves the cabinet's copy, so the room stays dirty and the
+/// conflict is what the caller shows.
+pub struct SessionSave<C> {
+    link: CabinetLink<C>,
+    /// Bases the cabinet has not accepted, oldest first: at most the unanswered one and the
+    /// newest a later Save put behind it.
+    queue: VecDeque<Vec<u8>>,
+    /// The last `409`, as the interface shows it; cleared by an accepted commit.
+    conflict: Option<String>,
+}
+
+impl<C: Cabinet> SessionSave<C> {
+    /// A link to a file the cabinet does not hold yet.
+    pub fn new(cabinet: C, file: impl Into<String>) -> Self {
+        Self { link: CabinetLink::new(cabinet, file), queue: VecDeque::new(), conflict: None }
+    }
+
+    /// A link to a file the cabinet already holds: a rejoin, or a restart that read `CABINET`
+    /// (the copy whose etag the next commit replaces).
+    pub fn from_copy(cabinet: C, file: impl Into<String>, version: u64, etag: impl Into<String>) -> Self {
+        Self { link: CabinetLink::from_copy(cabinet, file, version, etag), queue: VecDeque::new(), conflict: None }
+    }
+
+    /// The version the cabinet has for the file; the next commit is `version + 1`.
+    pub fn version(&self) -> u64 {
+        self.link.version()
+    }
+
+    /// The etag the next commit must name as `expectedVersion`; `None` before the first commit.
+    pub fn expected(&self) -> Option<&str> {
+        self.link.expected()
+    }
+
+    /// The last commit the cabinet accepted, if this caller published one.
+    pub fn last(&self) -> Option<&Committed> {
+        self.link.last()
+    }
+
+    /// Whether a base is waiting for the cabinet (a retryable failure; a later Save may have put a
+    /// newer base behind it).
+    pub fn pending(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    /// The last refused `409`, as the interface shows it: the room is dirty until the operator
+    /// resolves the cabinet's copy.
+    pub fn conflict(&self) -> Option<&str> {
+        self.conflict.as_deref()
+    }
+
+    /// Publish `bytes` as the file's next version. A base already queued is answered first, so a
+    /// newer Save never overtakes the one whose answer was lost; the newest base waits behind it.
+    pub fn save(&mut self, bytes: Vec<u8>) -> SaveAnswer {
+        self.queue.push_back(bytes);
+        while self.queue.len() > 2 {
+            // Keep the unanswered base and the newest one: the middle is superseded by the tail.
+            let _ = self.queue.remove(1);
+        }
+        self.flush()
+    }
+
+    /// Publish what a failed Save left queued, without a new base. `Idle` when nothing waited.
+    pub fn retry(&mut self) -> SaveAnswer {
+        self.flush()
+    }
+
+    fn flush(&mut self) -> SaveAnswer {
+        let Some(bytes) = self.queue.front().cloned() else { return SaveAnswer::Idle };
+        match self.link.commit(bytes) {
+            Ok(committed) => {
+                self.queue.pop_front();
+                self.conflict = None;
+                // A newer base queued behind an accepted one is published now: that is the queue's
+                // job, and the answer is the last attempt's.
+                match self.flush() {
+                    SaveAnswer::Idle => SaveAnswer::Committed(committed),
+                    other => other,
+                }
+            }
+            Err(error @ AdapterError::Conflict(_)) => {
+                // The same expectedVersion cannot succeed until the copy is resolved: the queue is
+                // emptied and the room stays dirty, which is what the caller shows.
+                self.queue.clear();
+                self.conflict = Some(error.to_string());
+                SaveAnswer::Refused(error)
+            }
+            Err(error) => SaveAnswer::Refused(error),
+        }
     }
 }

@@ -942,8 +942,13 @@ impl PdfCraftApp {
     fn room_tick(&mut self, ctx: &egui::Context) {
         let elapsed = ctx.input(|input| std::time::Duration::from_secs_f32(input.stable_dt));
         let mut shared = false;
+        let mut publishing = false;
         for view in &mut self.views {
             let page = view.view.current;
+            if view.session_save.as_ref().is_some_and(|save| save.pending()) {
+                // A base the cabinet did not take waits for the next probe: keep frames coming.
+                publishing = true;
+            }
             let Some(pump) = view.room.as_mut() else { continue };
             shared = true;
             let step = pump.tick(elapsed, page);
@@ -954,9 +959,15 @@ impl PdfCraftApp {
                 }
             }
         }
-        if shared {
+        // A hosted session's Save retries a base the cabinet did not take (a retryable failure),
+        // on a cadence slower than the room's.
+        let sessions: Vec<usize> = self.views.iter().enumerate().filter(|(_, view)| view.session_save.is_some()).map(|(index, _)| index).collect();
+        for index in sessions {
+            self.retry_session_save(index);
+        }
+        if shared || publishing {
             // The pump polls rather than waits for a push: keep the cadence alive while a shared
-            // document is open. A single-user app still sleeps between frames.
+            // document or a waiting publication is open. A single-user app still sleeps between frames.
             ctx.request_repaint_after(pdfcraft_collab_adapter::ROOM_INTERVAL);
         }
     }
