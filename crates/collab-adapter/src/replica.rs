@@ -81,7 +81,31 @@ impl<H: LiveSession + Presence + Texts> PdfReplica<H> {
                 this.pending.push(edit);
             }
         }
+        // `Texts` values are not journaled: read them back and hand the window the writes that
+        // changed, so a late joiner shows the current comment bodies and field values too.
+        let before = this.replica.view();
         this.session.sync_texts(&mut this.replica)?;
+        let after = this.replica.view();
+        for annotation in &after.annotations {
+            let Some(name) = annotation.name.as_ref() else { continue };
+            let previous = before.annotation(name).and_then(|annotation| annotation.contents.as_deref());
+            if previous != annotation.contents.as_deref() {
+                this.pending.push(Edit::SetAnnotationContents {
+                    page: annotation.page,
+                    index: annotation.index,
+                    text: annotation.contents.clone().unwrap_or_default(),
+                });
+            }
+        }
+        for field in &after.fields {
+            let previous = before.field(&field.name).and_then(|field| field.value.as_deref());
+            if previous != field.value.as_deref() {
+                this.pending.push(Edit::SetFieldValue {
+                    name: field.name.clone(),
+                    value: field_value(field_kind(&field.kind)?, field.value.as_deref().unwrap_or("")),
+                });
+            }
+        }
         Ok(this)
     }
 
