@@ -156,6 +156,12 @@ impl<C: Cabinet> CabinetLink<C> {
         self.last.as_ref()
     }
 
+    /// Name the etag the next commit replaces, without a commit: an operator's resolution names the
+    /// copy the cabinet holds now, and the room publishes over it.
+    pub fn expects(&mut self, etag: Option<String>) {
+        self.expected = etag;
+    }
+
     /// Publish the room's base as its next version. On `committed` the link advances; a stale etag
     /// is [`AdapterError::Conflict`] (the cabinet's `409`) and the link keeps the old version and
     /// etag, so the room keeps its base and the conflict is shown, not swallowed.

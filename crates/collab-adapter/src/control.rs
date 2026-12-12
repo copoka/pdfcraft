@@ -165,6 +165,20 @@ impl<C: Cabinet> Control<C> {
         self.flush()
     }
 
+    /// An operator's resolution of a conflict: name the copy the cabinet holds now, by its etag and
+    /// its numbering. The room's base stays where it is, the conflict clears, and the next commit
+    /// publishes the base over that copy instead of over the version the room expected.
+    pub fn resolve(&mut self, etag: impl Into<String>, version: u64) -> Result<(), AdapterError> {
+        let etag = etag.into();
+        let (base, _) = self.store.base_state();
+        let sha256 = self.store.base()?.map(|bytes| sha256(&bytes));
+        self.store.set_cabinet(Some(CabinetCopy { version: base, etag: etag.clone(), expected: Some(version), sha256 }))?;
+        self.link.expects(Some(etag));
+        self.queue.clear();
+        self.conflict = None;
+        Ok(())
+    }
+
     /// Why the room must not publish over the cabinet's copy, when it must not: the cabinet is
     /// ahead of the room's base, or the copy at the same version is not the bytes this room wrote
     /// (a file changed outside the session). `Ok(None)` when the base and the marker agree.

@@ -2173,3 +2173,26 @@ fn a_copy_that_changed_outside_the_session_is_refused_before_the_base_is_written
     assert!(matches!(control.commit(2, 0, base("new")), Err(AdapterError::Conflict(_))), "a commit is refused before the base is written");
     assert_eq!(control.base_state().0, 1, "nothing was written over the cabinet's copy");
 }
+
+#[test]
+fn a_resolution_names_the_cabinets_copy_and_the_next_commit_replaces_it() {
+    let dir = scratch_dir("resolve");
+    let cabinet = FakeCabinet::holding("cabinet-etag");
+    let mut control = Control::open(cabinet.clone(), "file-1", Store::open(&dir).expect("the store opens")).expect("the control plane opens");
+    control.commit(1, 0, base("mine")).expect("the base is written");
+    assert!(matches!(control.publish(), SaveAnswer::Refused(_)), "the cabinet holds another etag");
+    assert!(control.conflict().is_some());
+
+    // An operator names the copy the cabinet holds now: the room publishes over it instead of
+    // retrying the etag it expected.
+    control.resolve("cabinet-etag", 4).expect("the resolution is recorded");
+    assert!(control.conflict().is_none(), "the conflict clears");
+    assert!(!control.dirty(), "the marker now names the base");
+    control.commit(2, 0, base("next")).expect("a newer base");
+    assert!(matches!(control.publish(), SaveAnswer::Committed(_)), "the resolved copy is replaced");
+    assert_eq!(
+        cabinet.accepted().last().expect("the cabinet took the base").expected.as_deref(),
+        Some("cabinet-etag"),
+        "the commit names the resolved etag"
+    );
+}
