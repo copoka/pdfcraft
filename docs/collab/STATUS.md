@@ -6781,3 +6781,29 @@ Next: increment 2 (`DocSchema`/`HubAdapter`) can now be written against the mock
 local seam; the live presence feed and the four other apps' adoption wave
 (`contracts-3235-adoption-wave-20261212`) follow the crate, not a backend. These are docs-only
 commits: the PDF tree's code is unchanged since the gated `6f12a9443`.
+
+## Increment 2: the contract seams over `craft-live` (2026-12-12T05:01Z)
+
+Increment 2 landed as `crates/collab-adapter/src/hub.rs` (239 lines) plus 132 lines of tests: the
+`DocSchema` model half (a `PdfChange` ↔ its contract `Body`) and the `HubAdapter` session half
+(join, submit, replay, presence, text, leave) over `craft_live::Session`/`Presence`/`Texts` and the
+in-process `MockHub`. Merge-class changes ride lock-free; a structural page change takes the
+`pdf.page-tree` scope for one submission and a second client is refused, not queued. Roles are
+checked app-side and again by the relay; a viewer may still publish presence. `craft-live` is the
+ADR-0016 §3 fork pin (`copoka/craft-libs` `bd573ed6`, head of #8139); it has no dependencies, so no
+other craft-libs crate moved, and `deny.toml` allows that one source. Code head `87719fc9e`.
+
+Six new cases run over `MockHub`: two clients converge and a late joiner replays two tail entries;
+the page-tree scope serialises structural changes; viewer and commenter are refused at both layers;
+presence reaches peers with the document unchanged; a comment body reads back through `Texts`; every
+change round-trips through its contract body (a foreign kind or an opaque frame is refused).
+
+Gate on `agents` (tree synced from truth): `fmt --check` clean, `metadata --locked` OK,
+`test -p pdfcraft-collab-adapter` 31 of 31, `clippy -p pdfcraft-collab-adapter --all-targets
+--no-deps -D warnings` green. `cargo xtask ci` is 9 of 11 with the two host-environment reds
+(upstream `crates/render` clippy under stable 1.99.1, the LibreOffice `open_worker` case); `deny`
+passes with the new source. `.github` is untouched and `origin/main` is 0 behind.
+
+Next: wire `PresenceView::set_peers`/`set_sync` to a `PdfSession` so the presence pane takes its
+feed from the contract; when #8139 lands, move the pin to its merge commit and let the two
+whole-string properties use the `Texts` path instead of compare-and-set.

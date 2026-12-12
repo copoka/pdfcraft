@@ -357,3 +357,46 @@ but increment 2 (`DocSchema`/`HubAdapter`) is now written against `craft_live::S
 `craft_live::MockHub` rather than a local seam, and `PresenceView`'s live feed comes from the same
 traits. The six surfaces in this document map one to one: `DocSchema` is the model half,
 `HubAdapter` the session half, and the commit path stays app-side.
+
+## Increment 2: the contract seams over `craft-live` (2026-12-12)
+
+`crates/collab-adapter/src/hub.rs` is the increment the plan called `impl DocSchema`/`impl HubAdapter`.
+The contracts that landed (`storytold/craft-libs#8139`) are `Session`, `Presence`, `Texts`, `MockHub`
+and `NoLive`; they define no trait of their own named `DocSchema` or `HubAdapter`, so those two are
+the app-side seams over `craft_live` and add no message: `DocSchema` is the model half (a change ↔
+its contract `Body`), `HubAdapter` is the session half (join, submit, replay, presence, text, leave).
+
+- **The pin (ADR-0016 §3).** `craft-live` is a git dependency on `copoka/craft-libs` at
+  `bd573ed6ab04b057d404bc99ec2ea3a67c9ec2da`, the head of `feat/live-session-contracts` and PR
+  `storytold/craft-libs#8139`. The crate has no dependencies, so it takes one rev of the fork's tree
+  and none of the other craft-libs crates move (they stay at the upstream pin). `deny.toml`'s
+  `allow-git` gains that one URL, with the same condition; drop the fork pin for the merge commit
+  when the PR lands.
+- **Two classes, unchanged.** A merge-class change (comment, reply, field value) travels as a
+  lock-free `Body::Crdt { kind: "pdf.change" }` and is resolved when each replica applies it. A
+  structural page change travels as `Body::Command` under the `pdf.page-tree` scope, which the
+  session takes for one submission and releases at once; a second client is refused, not queued.
+- **Roles.** The app-side `Access` gates a viewer and a commenter before the relay sees a change;
+  the contract enforces the same role again (`SessionError::ReadOnly`), so neither layer is the only
+  one. A `View` session may still publish presence.
+- **Texts.** `annotation.set_contents` and `field.set_value` address `text:annotation:<NM>` and
+  `text:field:<name>`. The whole-string compare-and-set stays the command path for now; the text id
+  is where the `Texts` engine replaces it once concurrent bodies must merge.
+- **Presence.** `publish`/`snapshot` are the contract's latest-wins surface; the model is still
+  `PresenceView` in `ui-egui`, which can now take its feed from here instead of a local seam.
+
+Six cases run over `MockHub` in `tests.rs`: two clients converge and a late joiner replays the tail,
+the page-tree scope serialises structural changes, roles are enforced at both layers, presence
+reaches peers without touching the document, a comment body reads back through `Texts`, and every
+change round-trips through its contract body (a foreign kind or an opaque frame is refused).
+
+Gate on the host `agents`: `cargo fmt --all -- --check`, `cargo metadata --locked --no-deps`,
+`cargo test -p pdfcraft-collab-adapter` 31 of 31, `cargo clippy -p pdfcraft-collab-adapter
+--all-targets --no-deps -- -D warnings`. `cargo xtask ci` passes 9 of 11; the two reds are the host
+environment (workspace `clippy` on upstream `crates/render/src/text/layout.rs:291` under stable
+1.99.1, and the LibreOffice `open_worker` case), not this change. `cargo deny` passes with the new
+source allowed.
+
+Next: when #8139 lands, move the pin to its merge commit and wire `PresenceView::set_peers`/
+`set_sync` to a `PdfSession`; then the two whole-string properties move from compare-and-set to the
+`Texts` path, and the adoption wave (`contracts-3235-adoption-wave-20261212`) can share this shape.
