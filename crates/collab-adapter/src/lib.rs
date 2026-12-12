@@ -50,6 +50,9 @@
 //!   ([`BridgeHost`](host::BridgeHost)), both behind one [`HostTransport`](host::HostTransport);
 //!   [`HostLink`](host::HostLink) answers the peer that wrote and broadcasts an accepted change to
 //!   the others, and [`HostDriver`](host::HostDriver) serves and ticks on the host's clock.
+//! - [`http`] — the cabinet's commit endpoint over plain HTTP as a [`Cabinet`] (increment 1.23), so
+//!   a shell attaches [`HostDriver`](host::HostDriver) to a real publication target instead of a
+//!   test double; TLS and the page's `fetch` stay `craft-cloud`'s half.
 //!
 //! Two properties are the whole `Texts` surface here (adapters.md §3): a comment body
 //! (`annotation.set_contents`) and a form-field value (`field.set_value`). Both are edited through
@@ -65,6 +68,8 @@ pub mod change;
 pub mod commit;
 pub mod control;
 pub mod host;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod http;
 pub mod hub;
 pub mod presence;
 pub mod replica;
@@ -85,6 +90,8 @@ pub use host::{
     AccessWire, BridgeHost, BridgePeer, HostDriver, HostFrame, HostLink, HostTransport, MAX_FRAME_BYTES, PeerId, PeerMessage, Publication,
     RoomMessage, Served, TailChange,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use http::HttpCabinet;
 pub use hub::{DocSchema, HubAdapter, MERGE_KIND, PAGE_TREE_SCOPE, PdfSession, TextEdit};
 pub use presence::{PAGE_KIND, PageSelection, Room, RoomPeer};
 pub use replica::{PdfReplica, Replica, Submitted};

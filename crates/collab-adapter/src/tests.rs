@@ -2381,9 +2381,11 @@ fn the_room_loop_serves_a_scripted_link_in_order() {
 
 use std::time::Duration;
 
-use crate::host::{BridgeHost, HostDriver, RoomMessage};
+use crate::host::{BridgeHost, HostDriver, Publication, RoomMessage};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::host::{HostTransport, PeerMessage};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::http::HttpCabinet;
 
 #[test]
 fn the_page_bridge_joins_submits_and_broadcasts_one_loop() {
@@ -2551,4 +2553,120 @@ fn the_desktop_socket_serves_two_peers_and_their_broadcast() {
     assert!(matches!(ada.next(), Some(RoomMessage::Published { answer: crate::host::Publication::Committed { version: 1, .. } })));
     assert_eq!(cabinet.accepted().len(), 1, "the socket loop published the room's base");
     assert_eq!(driver.transport().peers().len(), 2, "both peers are still connected");
+}
+
+// ── increment 1.23: the cabinet's HTTP callback behind `Cabinet` ────────────
+
+/// A cabinet endpoint on loopback: one connection per prepared answer, and the callback body each
+/// one received. The request is read before the answer is written, so a test that returns from
+/// `commit` sees the record.
+#[cfg(not(target_arch = "wasm32"))]
+struct CabinetStub {
+    address: std::net::SocketAddr,
+    seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn serve_cabinet(answers: Vec<(u16, String)>) -> CabinetStub {
+    use std::io::Write;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("the cabinet stub listens");
+    let address = listener.local_addr().expect("the stub has an address");
+    let seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let recorded = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for (status, body) in answers {
+            let (mut stream, _) = listener.accept().expect("the stub accepts");
+            let request = read_callback(&mut stream);
+            recorded.lock().expect("the stub's record opens").push(serde_json::from_slice(&request).expect("a JSON callback"));
+            let response =
+                format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(response.as_bytes()).expect("the stub answers");
+        }
+    });
+    CabinetStub { address, seen }
+}
+
+/// Read one request until its headers and `Content-Length` body are complete, then return the body.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_callback(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    use std::io::Read;
+
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if let Some(split) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buffer[..split]);
+            let length =
+                head.lines().find_map(|line| line.strip_prefix("Content-Length:").and_then(|value| value.trim().parse::<usize>().ok())).unwrap_or(0);
+            if buffer.len() >= split + 4 + length {
+                return buffer[split + 4..split + 4 + length].to_vec();
+            }
+        }
+        let read = stream.read(&mut chunk).expect("the request arrives");
+        if read == 0 {
+            return Vec::new();
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_http_callback_publishes_the_rooms_base_and_names_a_stale_copy() {
+    let stub = serve_cabinet(vec![(201, r#"{"version":1,"etag":"etag-1"}"#.to_owned()), (409, r#"{"version":9,"etag":"etag-9"}"#.to_owned())]);
+    let mut cabinet = HttpCabinet::new(&format!("http://{}/cabinet/commit", stub.address)).expect("the endpoint parses");
+
+    let first = cabinet.commit(&CommitRequest::new("file-1", 1, None, b"%PDF-1.7 first".to_vec())).expect("the cabinet takes the first base");
+    assert_eq!(first, Committed { version: 1, etag: "etag-1".to_owned() });
+
+    let second = cabinet.commit(&CommitRequest::new("file-1", 2, Some("etag-1".to_owned()), b"%PDF-1.7 second".to_vec()));
+    assert!(
+        matches!(&second, Err(CabinetError::Stale { expected: Some(expected), actual }) if expected == "etag-1" && actual == "etag-9"),
+        "a 409 names both copies: {second:?}"
+    );
+
+    let seen = stub.seen.lock().expect("the stub's record opens");
+    assert_eq!(seen.len(), 2, "one callback per commit");
+    assert_eq!(seen[0]["fileId"], "file-1");
+    assert_eq!(seen[0]["version"], 1);
+    assert!(seen[0].get("expectedVersion").is_none(), "the first commit replaces no copy");
+    assert_eq!(seen[0]["sha256"], serde_json::json!(sha256(b"%PDF-1.7 first")), "the callback carries the bytes' digest");
+    assert_eq!(seen[1]["expectedVersion"], "etag-1", "the second commit names the copy it replaces");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_host_driver_publishes_the_room_over_the_http_callback() {
+    let stub = serve_cabinet(vec![(200, r#"{"version":1,"etag":"etag-1"}"#.to_owned())]);
+    let dir = scratch_dir("http-cabinet");
+    let cabinet = HttpCabinet::new(&format!("http://{}/cabinet/commit", stub.address)).expect("the endpoint parses");
+    let room = RoomLoop::open(cabinet, "file-1", &dir, Some(room_seed())).expect("the room opens");
+    let mut host = BridgeHost::new();
+    let ada = host.attach();
+    let mut driver = HostDriver::new(room, host);
+
+    ada.join().expect("the join is written");
+    driver.pump(1_000).expect("the join is served");
+    assert!(matches!(ada.receive(Duration::from_millis(10)), Some(RoomMessage::Joined { version: 0, .. })), "the join sees the seeded base");
+    ada.submit("ada", Access::Edit, &note("hello", "first", "ada")).expect("the edit is written");
+    driver.pump(2_000).expect("the edit is served");
+    assert!(
+        matches!(ada.receive(Duration::from_millis(10)), Some(RoomMessage::Accepted { version: 1, published: None })),
+        "the edit is acknowledged and not yet forced"
+    );
+    ada.commit().expect("the commit is written");
+    driver.pump(3_000).expect("the commit is served");
+    assert!(
+        matches!(ada.receive(Duration::from_millis(10)), Some(RoomMessage::Published { answer: Publication::Committed { version: 1, .. } })),
+        "the real callback took the room's base"
+    );
+
+    let seen = stub.seen.lock().expect("the stub's record opens");
+    assert_eq!(seen.len(), 1, "the commit is one callback");
+    assert_eq!(seen[0]["fileId"], "file-1");
+    assert_eq!(seen[0]["version"], 1);
+    let bytes =
+        base64::engine::general_purpose::STANDARD.decode(seen[0]["bytes"].as_str().expect("the callback carries base64")).expect("the bytes decode");
+    assert!(bytes.starts_with(b"%PDF"), "the cabinet receives the room's document");
 }
