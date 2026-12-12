@@ -6600,4 +6600,6 @@ failures, not this increment. `.github` and the `bd573ed6` pin untouched; `origi
 `feat/collab-adapter-projection`, MERGEABLE).
 
 Next: attach the desktop host and the HTTP cabinet in the app's `room_tick` behind the `collab`
-feature; move the pin to the merge commit when `#8139` lands (still OPEN).
+feature; move the pin to the merge commit when `#8139` lands (still OPEN). The fork `ci.yml`
+dispatch answered `422 Actions has been disabled` (one attempt this pass), so the host gate above
+is the evidence.
