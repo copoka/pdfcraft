@@ -6747,7 +6747,9 @@ is 9 of 11 with the same two host-environment reds as the 2026-12-11 run (upstre
 record) change no code.
 
 `origin/main` moved to `4ba163843` (two README docs commits) and is merged as `c78390cb4`
-(0 behind, 16 ahead); the fork PR `copoka/pdfcraft#2` carries the same tree. Next: the contracts
+(0 behind, 16 ahead); the fork PR `copoka/pdfcraft#2` carries the same tree. The upstream-ready
+`feat/collab-adapter-projection` carries the same presence commit (`d249bedf6`) on `4ba163843`:
+0 behind, merge-tree rc 0, not pushed (no workflow scope). Next: the contracts
 PR's session and presence surface replaces `PresenceView::set_peers`/`set_sync` with the live
 feed; increment 2 (`DocSchema`/`HubAdapter`) still waits for it. Fork Actions stay disabled:
 one dispatch attempt on 2026-12-12 answered `422 Actions has been disabled for this repository`
