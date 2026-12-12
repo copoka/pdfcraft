@@ -57,10 +57,10 @@ with a second presence wire.
 **3. Texts.** `Texts` is the boundary; a mature CRDT sits behind it, and `craft-crdt` (`#345`)
 is conditional on the differential oracle (RFC-0020 surface 4 and landing order 3). PdfCraft
 has no page-text path in a session on purpose: page content edits are not in the op table and
-`session.apply` callers bypass collaboration (STATUS §7). What *is* text and does merge today
-is the comment body (`annotation.set_contents`) and a form-field value (`field.set_value`) —
-both whole strings, with the server's order deciding a concurrent write. Those two properties
-are the whole `Texts` surface here; so there is no `stale` text path to delete here.
+`session.apply` callers bypass collaboration (STATUS §7). What *is* text is the comment body
+(`annotation.set_contents`) and a form-field value (`field.set_value`). Since increment 1.11 both
+are edited as per-character `TextOp`s in `Body::Crdt` and merged by the engine; the whole string is
+only what a replica writes. Those two properties are the whole `Texts` surface here.
 
 **4. The PDF model.** The adapter maps the app's document into the contract's object model and
 back. The branch already has this mapping in both directions (`collab-pdf`,
@@ -380,8 +380,10 @@ its contract `Body`), `HubAdapter` is the session half (join, submit, replay, pr
   the contract enforces the same role again (`SessionError::ReadOnly`), so neither layer is the only
   one. A `View` session may still publish presence.
 - **Texts.** `annotation.set_contents` and `field.set_value` address `text:annotation:<NM>` and
-  `text:field:<name>`. The whole-string compare-and-set stays the command path for now; the text id
-  is where the `Texts` engine replaces it once concurrent bodies must merge.
+  `text:field:<name>`. An edit is a sequence of per-character `TextOp`s, each a lock-free
+  `Body::Crdt { kind: "pdf.text" }`; the session applies them through the relay's `Texts` engine and
+  each replica writes the resolved string. `submit` refuses a whole-string `Set*` change and points
+  at `edit_text`; per-user undo submits the edit's inverse operations.
 - **Presence.** `publish`/`snapshot` are the contract's latest-wins surface; the model is still
   `PresenceView` in `ui-egui`, which can now take its feed from here instead of a local seam.
 
@@ -448,3 +450,31 @@ turn), `clippy` green for the adapter and `pdfcraft-ui-egui` (all targets, `-D w
 `cargo test -p pdfcraft-ui-egui` green including the two-client presence case: Bo publishes a page
 and selection, Ada's app drives a pump over its own `PdfSession`, the row fills from the room, and
 turning Ada's page reaches Bo's room. `.github` is untouched and the `craft-live` pin is unchanged.
+
+## Increment 1.11: the two whole-string properties on `Texts` (2026-12-12)
+
+`crates/collab-adapter/src/text.rs` takes `annotation.set_contents` and `field.set_value` off the
+compare-and-set. An edit becomes per-character `TextOp`s (`Body::Crdt { kind: "pdf.text" }`), and the
+session submits and applies each through the relay's `Texts` engine — the same surface a replica
+reads the resolved string back from. `PdfSession::edit_text(from, to)` seeds a fresh text from the
+value the document shows, diffs the longest common prefix and suffix, and returns the sequenced
+entries plus `inverse`; `undo_text` submits the inverse as an ordinary edit, so per-user undo never
+overwrites a concurrent change. The app keeps a mirror of the operations it published or applied and
+lays it out by the engine's causal rule: it never looks inside `TextState`, but it can name the
+character an edit deletes and the one an insert anchors after. A session that never received the seed
+cannot name those characters and is refused (`Invalid`), not given a duplicated seed. `submit` now
+directs a whole-string `Set*` to `edit_text`; the resolved write stays the replica's own step.
+
+The reference engine orders a character's children by identifier, so an insert after a character with
+a child falls after that child's subtree: mid-tail inserts append. A replacement that starts at the
+head has no anchor and is expressed as a full rewrite of the known characters, which reads correctly
+for one editor and still converges. This is the `RgaEngine`'s reference semantics, not a second
+protocol; a mature engine behind the same `Texts` trait (#345) keeps the diff and the mirror.
+`bd573ed6` and `.github` are untouched.
+
+Gate on `agents`: `fmt --all -- --check` clean, `metadata --locked` OK, `test -p
+pdfcraft-collab-adapter` 42 of 42 (seven new cases: the field merge in two orders, the layout under
+reversal and repeat, a comment body converging, the inverse undo, the unknown-text refusal, the role
+gate, the journaled text tail), `clippy` green for the adapter and `pdfcraft-ui-egui` (all targets,
+`-D warnings`), `test -p pdfcraft-ui-egui --test it` 1720 of 1720 (9 ignored). `origin/main` is 0
+behind; the fork PR `copoka/pdfcraft#2` carries the same tree.

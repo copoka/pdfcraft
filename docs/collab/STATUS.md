@@ -6862,3 +6862,29 @@ page reaches Bo's room. The `--lib` run is 493 of 494; its one red is the known 
 
 Next: when `#8139` lands, move the pin to its merge commit and take `annotation.set_contents`/
 `field.set_value` to `Texts::apply`; then the cabinet's commit and role changes (`adapters.md`).
+
+## Increment 1.11: the whole-string properties on `Texts` (2026-12-12)
+
+`crates/collab-adapter/src/text.rs` takes `annotation.set_contents` and `field.set_value` off the
+compare-and-set. An edit is per-character `TextOp`s, each a lock-free `Body::Crdt { kind:
+"pdf.text" }`; `PdfSession::edit_text(from, to)` seeds a fresh text from the value the document
+shows, diffs the common prefix and suffix, submits and applies every operation through the relay's
+`Texts` engine (the surface a replica reads the resolved string back from), and returns the entries
+plus `inverse`. `undo_text` submits that inverse as an ordinary edit, so per-user undo never
+overwrites a concurrent change; the app's mirror of published/applied operations names the character
+an edit deletes, and a session that never saw the seed is refused instead of seeding a duplicate.
+`submit` now sends a whole-string `Set*` to `edit_text`; the resolved write is the replica's own step.
+
+The reference `RgaEngine` orders a character's children by identifier, so a mid-tail insert after a
+character with a child appends after that subtree; a replacement at the head has no anchor and is
+written as a full rewrite of the known characters (correct for one editor, convergent with another).
+That is the pinned engine's reference semantics, not a second protocol; the diff and the mirror stay
+when a mature engine sits behind the same trait (#345). `bd573ed6` and `.github` are untouched.
+
+Gate on `agents`: `fmt --all -- --check`, `metadata --locked`, `test -p pdfcraft-collab-adapter` 42
+of 42, `clippy --all-targets --no-deps -D warnings` green for the adapter and `pdfcraft-ui-egui`,
+`test -p pdfcraft-ui-egui --test it` 1720 of 1720 (9 ignored). `origin/main` is 0 behind; truth
+`collab/integration` is pushed to the fork, and `copoka/pdfcraft#2` carries the same tree.
+
+Next: the cabinet's commit and role changes (`adapters.md`); move the pin to #8139's merge commit
+when it lands.
