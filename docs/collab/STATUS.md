@@ -7268,3 +7268,23 @@ red is not part of this gate.
 
 This pass measured drift only; the pin still drops to the `craft-libs#8139`/`#8201` merge commit
 when they land (both OPEN).
+
+## Drift `origin/main` `8aa7d4743` merged (2026-12-14)
+
+`origin/main` moved 5 commits ahead of the truth head `dd0a28204` (4 files, +86/−7): the JS
+`Field.doc` now exposes the live owning document (`crates/js/src/document.rs`, `lib.rs`, the test
+moved into `tests.rs`), the OCR `Recognize` no longer skips a scan that carries one point per pixel
+when preprocessing is on (`crates/engine/src/ocr.rs`), and merge `#7682`/`#8564` on top. None of it
+touches the adapter, the daemon, `ui-egui` or the `craft-live` pin, and `git merge-tree` returned
+rc 0, so the merge commit `a32262ec5` took all four files verbatim. `.github` (still the fork base),
+the `craft-live` pin `83724dbd` and `Cargo.lock` are unchanged by it. The upstream-ready branch
+`feat/collab-adapter-projection` carries the same merge as `378793fc8`, 0 behind `origin/main`.
+
+Gate on `agents` (gate env `CRAFT_I18N_DIR`/`CRAFT_FONTS_DIR`, `CARGO_INCREMENTAL=0`, `-j 6`): fmt
+and `metadata --locked` clean; `cargo test -p pdfcraft-engine -p pdfcraft-js` green (engine 955 +
+9 date-language + 60 `it`, js 237, the merge's own tests included); clippy on those two crates
+`--all-targets --no-deps -D warnings` clean; adapter 138/138; `cargo xtask layers` 41 crates, no
+violations. The known LibreOffice `open_worker` env red is not part of this gate.
+
+This pass measured drift only; the pin still drops to the `craft-libs#8139`/`#8201` merge commit
+when they land (both OPEN).
